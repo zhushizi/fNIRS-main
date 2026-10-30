@@ -214,13 +214,28 @@ def _body_of(p) -> dict[str, Any]:
         "ok": True,
         "channel": p.channel,
         "times": one,
+        # —— 绝对量（不依赖基线，开机就有）——
         "rso2": [p.rso2],                     # = TOI，百分数
-        "hbo": [p.hbo], "hbr": [p.hbr],
+        "hbo": [p.hbo], "hbr": [p.hbr],       # SRS 绝对浓度 µM
+        "thi": [p.thi],                       # k·tHb 指数 µM
+        # —— 相对基线的派生量（没有基线时全为 null）——
+        #    ⚠️ 这一组 2026-10-30 补齐。第一版只发了 delta_thb / delta_thi，
+        #    ΔHbO/ΔHbR/ΔTOI 和 AUC 全漏了 —— 写接入文档时才发现，
+        #    文档里引用了 auc_min 而包体里根本没有这个字段。
+        "delta_hbo": [p.d_hbo], "delta_hbr": [p.d_hbr],
         "delta_thb": [p.d_thb],
-        "thi": [p.thi], "delta_thi": [p.d_thi],
+        "thi_ratio": [p.thi_ratio],           # 基线 = 1.00 的比值口径
+        "delta_thi": [p.d_thi],               # thi_ratio − 1.00
+        "delta_rso2": [p.d_toi],              # %O₂
+        "delta_rso2_rel": [p.d_toi_rel],      # %
+        # —— 去饱和负荷 ——
+        "auc_min": p.auc_min,                 # %·min
+        "auc_below_s": p.auc_below_s,         # 低于警戒线的累计秒数
+        # —— 基线状态 ——
         "baseline_ready": p.baseline_ready,
         "latest_rso2_pct": p.rso2,
         "baseline_rso2_pct": p.baseline_rso2_pct,
+        # —— 包的形状 ——
         "replace_full_series": False,         # 逐点追加，见 _emit 的说明
         "sample_count": 1,
         "window_start_s": p.t, "window_end_s": p.t,

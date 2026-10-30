@@ -135,13 +135,86 @@ bye            →  [剩余的点…] + bye_ack   ← 收尾，bye_ack.body.stat
 
 | type | body | 说明 |
 |---|---|---|
-| `capture_baseline` | — | 各通道各取此刻的值当基线 |
+| `capture_baseline` | — | 重新采一轮基线，**广播到所有通道** |
 | `set_baseline_toi` | `{"toi":65.0,"channel":1}` | 手填 TOI 基线，**只作用于该通道** |
-| `reset_auc` | — | AUC 清零 |
+| `reset_auc` | — | AUC 清零，参考点取当前基线的 TOI |
 | `set_avg` | `{"n":20}` | 平均窗口（周期数），默认 20 |
 | `heartbeat` | — | 串口安静时把积压的点吐出来 |
 
 都回 `command_ack`：`{"ref_seq":…, "ok":true, "command":"…"}`。
+`ok:false` 时 `message` 里有原因。
+
+基线与 AUC 的语义比较绕，单列一节 —— 见 §3.4。
+
+---
+
+### 3.4 基线与 AUC 的语义
+
+> 这一整套判断都在解码器里（`BaselineManager`）。
+> **不要在安卓侧另写一套** —— 两边各判一次，出了分歧无从查起。
+> 安卓只负责发命令、读状态。
+
+#### 基线：三条路
+
+| 怎么来的 | 要发什么 | 说明 |
+|---|---|---|
+| **自动** | 什么都不用发 | 开机后攒够 **20 个点**（约 30 s）自动设上；带异常标志的点会被跳过 |
+| **抓取当前** | `capture_baseline` | **重新攒 20 个点**再设上 —— 不是拿此刻那一个点 |
+| **手填 TOI** | `set_baseline_toi` | **只改 TOI 那一项**，HbO/HbR/tHb 的基线不动 |
+
+```json
+{"ver":1,"type":"capture_baseline","seq":5,"ts_ms":…,"body":{}}
+{"ver":1,"type":"set_baseline_toi","seq":6,"ts_ms":…,
+ "body":{"toi":65.0,"channel":1}}
+```
+
+两处容易踩的：
+
+- **作用范围不一样。** `capture_baseline` 广播到所有通道，各通道各取自己
+  此刻的值（一次操作、各存各算）。`set_baseline_toi` **只作用于
+  `channel` 指定的那一个**；不给 `channel` 就是 1 号。
+  为什么不广播：操作者填的数是看着某一路的读数填的，广播给别的通道
+  等于替它们编一个基线。
+- **没有浓度基线时手填会被拒。** 返回 `command_ack` 的 `ok:false`，
+  `message` 为「还没有浓度基线」。因为 ΔHbO/ΔHbR/ΔtHb 需要抓取得到的
+  浓度基线，手填只能改 TOI 那一项。先等自动基线或点「抓取当前」。
+
+基线状态从每条 `live_analysis_batch` 里读：`baseline_ready`、
+`baseline_rso2_pct`。基线没建立前，`delta_*` 系列全是 `null`。
+
+#### AUC：基准值**不单独设**，取当前基线的 TOI
+
+```json
+{"ver":1,"type":"reset_auc","seq":7,"ts_ms":…,"body":{}}
+```
+
+三个量的关系：
+
+```
+参考点 ref_toi = 复位那一刻的基线 TOI
+警戒线         = ref_toi × (1 − 0.20)          ← 即基线的 80%
+AUC            = ∫ max(警戒线 − TOI, 0) dt     ← 单位 %·min，字段 auc_min
+```
+
+**警戒线固定是基线 TOI 的 80%，不可通过接口配置**（要改得改解码器里的
+`AUC_REL_DROP` 常量并重新出包）。
+
+#### ⚠️ AUC 与基线是**解耦**的
+
+照 MOC400 的设计：**BL 随时可重抓、可手填，而 AUC 是整台手术的累计账，
+不该跟着被清掉。**
+
+| 发了什么 | 基线 | AUC 参考点 | AUC 累计值 |
+|---|---|---|---|
+| `capture_baseline` | 重设 | **不动** | **不清零** |
+| `set_baseline_toi` | 只改 TOI | **不动** | **不清零** |
+| `reset_auc` | **不动** | 取当前基线 TOI | 清零 |
+
+所以：**重抓基线不会把已经累计的去饱和负荷抹掉**；反过来 AUC 复位也不碰
+基线。要让 AUC 跟着新基线走，**得在抓完基线之后再发一次 `reset_auc`**。
+
+`ref_toi` 为空时（还没有基线、或从未复位过）**AUC 不累计**，
+包里的 `auc_min` / `auc_below_s` 是 `null`。
 
 ### 3.4 `bye`
 
@@ -167,13 +240,22 @@ bye            →  [剩余的点…] + bye_ack   ← 收尾，bye_ack.body.stat
    "ok": true,
    "channel": 1,
    "times": [97.653],
+
    "rso2": [84.1299],
    "hbo": [11.0847], "hbr": [2.0910],
+   "thi": [13.1757],
+
+   "delta_hbo": [0.0601], "delta_hbr": [-0.1032],
    "delta_thb": [-0.0431],
-   "thi": [13.1757], "delta_thi": [-0.0033],
+   "thi_ratio": [0.9967], "delta_thi": [-0.0033],
+   "delta_rso2": [0.3285], "delta_rso2_rel": [0.3919],
+
+   "auc_min": 0.0, "auc_below_s": 0.0,
+
    "baseline_ready": true,
    "latest_rso2_pct": 84.1299,
    "baseline_rso2_pct": 83.8014,
+
    "replace_full_series": false,
    "sample_count": 1,
    "window_start_s": 97.653, "window_end_s": 97.653,
@@ -185,22 +267,51 @@ bye            →  [剩余的点…] + bye_ack   ← 收尾，bye_ack.body.stat
  }}
 ```
 
+**绝对量**（不依赖基线，开机攒满第一个窗口就有）：
+
 | 字段 | 含义 | 与旧版的差别 |
 |---|---|---|
-| `channel` | 采集通道 1~4，**以数据帧回传为准** | 旧版恒 1 |
+| `channel` | 采集通道 1~4，**以数据帧回传的 byte10 为准** | 旧版恒 1 |
 | `times` | 数据时刻，秒（相对本次采集第一个样本） | 同 |
 | `rso2` | **TOI，百分数** | 旧版是 MBLL+固定基线的伪绝对，现在是 SRS 真绝对 |
-| `hbo` / `hbr` | SRS 绝对浓度 | 旧版是 ΔHbO/ΔHbR |
-| `delta_thb` / `delta_thi` | 相对基线的变化 | 同 |
-| `thi` | k·tHb 指数，不依赖基线 | 同 |
+| `hbo` / `hbr` | SRS 绝对浓度，µM | **旧版这两个是 ΔHbO/ΔHbR** |
+| `thi` | k·tHb 指数，µM | 同 |
+
+**相对基线的派生量**（基线未建立时**全为 `null`**）：
+
+| 字段 | 含义 | 单位 |
+|---|---|---|
+| `delta_hbo` / `delta_hbr` / `delta_thb` | 相对基线的浓度变化 | µM |
+| `thi_ratio` | THI 比值口径，**基线 = 1.00** | — |
+| `delta_thi` | `thi_ratio − 1.00` | — |
+| `delta_rso2` | TOI 相对基线的变化 | %O₂ |
+| `delta_rso2_rel` | 同上的相对百分比 | % |
+
+**去饱和负荷**（AUC 参考点未设时为 `null`，见 §3.4）：
+
+| 字段 | 含义 | 单位 |
+|---|---|---|
+| `auc_min` | ∫ max(警戒线 − TOI, 0) dt | %·min |
+| `auc_below_s` | 低于警戒线的累计时长 | 秒 |
+
+**包的形状与状态**：
+
+| 字段 | 含义 | 与旧版的差别 |
+|---|---|---|
+| `baseline_ready` / `baseline_rso2_pct` | 基线是否已建立、基线的 TOI | 后者不再是固定 65.0 |
+| `latest_rso2_pct` | 本点的 TOI（= `rso2[0]`，给只取单值的界面用） | 同 |
+| `sample_count` | 本包里有几个点，**恒为 1**（逐点追加） | 旧版是这一批的点数 |
+| `window_start_s` / `window_end_s` | 本包覆盖的时间范围，逐点模式下两者相等 | 同 |
 | `unit` | `"uM"`（微摩尔） | **旧版是 `"M"`（摩尔），差 10⁶** |
 | `replace_full_series` | `false` = 追加这一点 | 旧版恒 `true`，每秒整段重发 |
+| `n_cycles` | 本点平均了几个扫描周期 | 新增 |
 | `cyt` | **不再出现** | 两波长解不出细胞色素，需 ≥4 波长 |
 | `calibrated` | **新增**，见 §五 | — |
 | `cal_channel` | **新增**，见 §五 | — |
-| `flags` | **新增**，物理判据与质量标志（中文串） | — |
+| `flags` | **新增**，物理判据与质量标志（中文串数组） | — |
 
-没有值的量是 `null`（例如基线还没建立时的 `delta_*`），不是 `0`。
+> 没有值的量一律是 `null`，**不是 `0`**。把 `null` 当 0 画，
+> 基线建立之前那段会画出一条假的"零线"。
 
 > `replace_full_series` 的整段替换分支**请保留**。安卓重连、改基线后全段
 > 重算、清屏这三种情况仍会置 `true` 并一次性回整段。

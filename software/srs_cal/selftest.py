@@ -2697,6 +2697,53 @@ print("@@" + json.dumps(out))
                same_all and n_pts > 0,
                why or f"{arc.name}　{len(ref)} 个通道共 {n_pts} 点")
 
+    # --- ⑤ 包体字段 ↔ 接入文档，必须对得上 ------------------------------
+    # 2026-10-30：写文档时发现 README 引用了 auc_min，而 `_body_of` 里
+    # 根本没有这个字段 —— ΔHbO/ΔHbR/ΔTOI 和 AUC 整组都漏了。
+    # 靠人眼读两份文件才发现，不该靠人眼。这一条把它钉住。
+    sys.path.insert(0, str(here / "android"))
+    import android_embedded_decode as AED
+    from srs_cal.decoder import Point
+
+    probe_pt = Point(channel=1, t=1.0, n_cycles=20, rso2=84.0, hbo=11.0,
+                     hbr=2.0, thb=13.0, thi=13.0, mua=(0.1, 0.1))
+    body = AED._body_of(probe_pt)
+    readme = (here / "android" / "README_安卓接入.md").read_text(
+        encoding="utf-8")
+    # 文档里用反引号标出来的字段名
+    import re
+    doc_fields = set(re.findall(r"`([a-z][a-z0-9_]{2,})`", readme))
+    MUST = {"channel", "times", "rso2", "hbo", "hbr", "thi",
+            "delta_hbo", "delta_hbr", "delta_thb", "thi_ratio", "delta_thi",
+            "delta_rso2", "delta_rso2_rel", "auc_min", "auc_below_s",
+            "baseline_ready", "baseline_rso2_pct", "replace_full_series",
+            "unit", "n_cycles", "calibrated", "cal_channel", "flags"}
+    missing = sorted(MUST - set(body))
+    _check("23 包体含全部应有字段（ΔHbO/ΔHbR/ΔTOI/AUC 曾整组漏发）",
+           not missing, f"缺 {missing}" if missing else f"{len(body)} 个字段")
+    undoc = sorted(k for k in body if k not in doc_fields and k != "ok")
+    _check("23 包体里的每个字段文档里都写了（不留没人知道的字段）",
+           not undoc, f"文档没提 {undoc}" if undoc else "全部有记载")
+    nulls = [k for k, v in body.items()
+             if isinstance(v, list) and v and v[0] is None]
+    _check("23 没有基线时派生量是 null 而不是 0（当 0 画会出一条假零线）",
+           all(body[k][0] is None for k in
+               ("delta_hbo", "delta_hbr", "delta_rso2"))
+           and body["auc_min"] is None,
+           f"{len(nulls)} 个序列为 null：{nulls[:4]}")
+
+    # flags 不许重复：quality 已把 compute_toi 的物理判据转达进 last_qflags，
+    # 再拼一次 res.flags 会让同一条告警在包里出现两遍（实测「tHb 越界」×2）。
+    from srs_cal.decoder import _dedup
+    _check("23 flags 保序去重（同一条告警出现两遍，看的人会以为出了两次）",
+           _dedup(["a", "b", "a", "c", "b"]) == ["a", "b", "c"])
+    with_dup = Point(channel=1, t=1.0, n_cycles=20, rso2=84.0, hbo=11.0,
+                     hbr=2.0, thb=13.0, thi=13.0, mua=(0.1, 0.1),
+                     flags=_dedup(["tHb 越界", "tHb 越界", "最远探测器计数不足"]))
+    _check("23 组包时 flags 已经是去重过的",
+           AED._body_of(with_dup)["flags"] == ["tHb 越界", "最远探测器计数不足"],
+           f"{AED._body_of(with_dup)['flags']}")
+
 
 def main() -> int:
     print("=" * 72)

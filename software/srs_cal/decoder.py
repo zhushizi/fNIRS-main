@@ -54,6 +54,16 @@ MAX_POINTS_PER_CALL = 64
 PIPE_MAXPTS = 8
 
 
+def _dedup(items) -> list:
+    """保序去重。用在 flags 上 —— 同一条告警出现两遍，看的人会以为出了两次。"""
+    seen, out = set(), []
+    for x in items:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
 @dataclass
 class Point:
     """一次反演的输出。字段名对齐安卓既有的 `live_analysis_batch`。
@@ -197,7 +207,12 @@ class Decoder:
             mua=tuple(f(x) for x in np.asarray(res.mua).ravel()),
             baseline_ready=bl is not None,
             baseline_rso2_pct=f(bl.toi) if bl is not None else None,
-            flags=list(res.flags) + [str(x) for x in p.last_qflags],
+            # ⚠️ 去重：`quality.update(physics_flags=res.flags)` 已经把
+            #    compute_toi 的物理判据转达进 last_qflags 了，再把 res.flags
+            #    拼一遍会让同一条消息在包里出现两次（实测「tHb 13.2 µM 越界」
+            #    重复两遍）。两边都取是为了 quality 没跑过时也不丢物理判据。
+            flags=_dedup([str(x) for x in p.last_qflags]
+                         + [str(x) for x in res.flags]),
         )
         if d is not None:
             pt.d_hbo, pt.d_hbr, pt.d_thb = f(d.d_hbo), f(d.d_hbr), f(d.d_thb)
