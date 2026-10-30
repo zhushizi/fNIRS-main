@@ -2506,6 +2506,198 @@ print("@@" + json.dumps(out))
            ok_attr)
 
 
+def t23_android_bundle() -> None:
+    """23 安卓交付包：生成、独立可跑、与 PC 逐点一致、防分叉。
+
+    2026-10-30 新增。交付形态是 Chaquopy 跑 Python，Java 调
+    `dispatch_message(json) -> json`。这一组判据守四件事：
+
+    ① **标定常数没被手改。** `calibration_const.py` 由 JSON 生成，
+       两边逐值核对。六个数（G(λ)×2、k、b、波长、距离）改错一个，
+       出的 TOI 全错而且不报错。
+    ② **交付包是生成的，不是拷贝的。** 这个项目被拷贝分叉害过三次 ——
+       三份 config.py 连 0x01 代表哪个波长都不一样。BUNDLE.json 记
+       每个文件的 SHA-256，手改当场抓出来。
+    ③ **包能在没有界面库的解释器里独立跑完整条链。** 安卓上没有 PyQt。
+       在**子进程**里封死 PyQt5/pyqtgraph/matplotlib/pandas/scipy
+       （同进程拦没用，父进程早就 import 过了）。
+    ④ **与 PC 端逐点一致。** 同一段真机归档，走 `dispatch_message`
+       这条安卓路径出的 TOI，必须与直接喂 `ChannelPipeline` 的 PC 路径
+       **逐点逐位相同**。
+    """
+    print("\n[23] 安卓交付包")
+    import base64
+    import json
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    import numpy as np
+
+    here = Path(__file__).resolve().parents[1]          # software/
+
+    # --- ① 标定常数 vs JSON ---------------------------------------------
+    from srs_cal import calibration_const as CC
+    cal_json = json.loads(
+        (here / "srs_cal" / "标定参数" / CC.SOURCE_JSON)
+        .read_text(encoding="utf-8"))
+    same = (CC.GAIN_CORRECTION == cal_json["gain_correction"]
+            and CC.K == cal_json["k"] and CC.B == cal_json["b"]
+            and CC.WAVELENGTHS_NM == cal_json["wavelengths_nm"]
+            and CC.RHO_CM == cal_json["rho_cm"]
+            and CC.VERSION == cal_json["version"])
+    _check("23 代码内的标定常数与 JSON 逐值相同（手改 .py 会被抓出来）",
+           same, f"{CC.VERSION}　G={CC.GAIN_CORRECTION}　k={CC.K} b={CC.B}")
+    _check("23 k=1/b=0 时 CALIBRATED 为假（TOI 是趋势量不是绝对血氧值）",
+           CC.CALIBRATED is (not (CC.K == 1.0 and CC.B == 0.0)),
+           f"calibrated={CC.CALIBRATED}")
+
+    # --- ② 生成交付包并校验 ----------------------------------------------
+    sys.path.insert(0, str(here / "tools"))
+    import build_android_bundle as BB
+
+    out = Path(tempfile.mkdtemp(prefix="bundle_")) / "android_python"
+    BB.build(out)
+    bad = BB.verify(out)
+    _check("23 交付包生成后与仓库源文件逐位一致", not bad,
+           "；".join(bad[:2]) if bad else f"{len(BB.FILES)} 个文件")
+    man = json.loads((out / "BUNDLE.json").read_text(encoding="utf-8"))
+    _check("23 BUNDLE.json 记下来源 commit 与每个文件的 SHA-256"
+           "（现场能回答「手机上这份是哪一版」）",
+           "source_commit" in man and len(man["files"]) == len(BB.FILES)
+           and all(len(v["sha256"]) == 64 for v in man["files"].values()),
+           f"commit {man.get('source_commit','')[:12] or '（非 git）'}")
+    # 手改一个字节，必须被抓出来
+    victim = out / "srs_cal" / "calibration_const.py"
+    victim.write_text(victim.read_text(encoding="utf-8") + "\n# 手改\n",
+                      encoding="utf-8")
+    _check("23 包内文件被手改后校验必须失败（防分叉的那道闸）",
+           bool(BB.verify(out)),
+           "；".join(BB.verify(out))[:60])
+    BB.build(out)                                        # 复原
+
+    # --- ③④ 子进程里跑交付包，并与 PC 路径逐点比 --------------------------
+    from srs_cal.archive import list_archives
+    arcs = [p for p in list_archives() if p.stat().st_size > 20000]
+    if not arcs:
+        _check("23 （跳过端到端：没有可用的真机归档）", True)
+        return
+    arc = max(arcs, key=lambda p: p.stat().st_size)
+
+    probe = r'''
+import sys, json, base64
+BLOCK = ("PyQt5", "pyqtgraph", "matplotlib", "tkinter", "pandas", "scipy")
+class _B:
+    def find_module(self, n, p=None):
+        return self if n.split(".")[0] in BLOCK else None
+    def load_module(self, n):
+        raise ImportError("blocked:" + n)
+sys.meta_path.insert(0, _B())
+bundle, arc = sys.argv[1], sys.argv[2]
+sys.path.insert(0, bundle)
+out = {}
+try:
+    import android_embedded_decode as A
+    # 读归档：只用标准库，不碰仓库代码（交付包里本来就没有 archive.py）
+    with open(arc, "rb") as fh:
+        fh.readline()
+        blob = fh.read()
+    REC, FRM = 8 + 26, 26
+    recs = [(blob[i:i+8], blob[i+8:i+REC])
+            for i in range(0, len(blob) - REC + 1, REC)]
+    import struct
+    def call(m):
+        return json.loads(A.dispatch_message(json.dumps(m)))
+    call({"ver":1,"type":"hello","seq":1,"ts_ms":0,"body":{}})
+    toi = {}
+    seq = 1
+    for t8, raw in recs:                      # 每次一帧 —— 与 PC 逐帧对齐
+        seq += 1
+        t_rel = struct.unpack_from("<d", t8, 0)[0]
+        r = call({"ver":1,"type":"serial_data","seq":seq,"ts_ms":0,
+                  "body":{"payload_b64": base64.b64encode(raw).decode(),
+                          "byte_len": len(raw),
+                          "t_host_ms": t_rel * 1000.0}})
+        for m in r:
+            if m["type"] == "live_analysis_batch":
+                b = m["body"]
+                toi.setdefault(b["channel"], []).append(b["rso2"][0])
+    out["toi"] = {str(k): v for k, v in toi.items()}
+    out["third"] = sorted(m for m in ("numpy","scipy","pandas","PyQt5",
+                                      "pyqtgraph","matplotlib")
+                          if m in sys.modules)
+    out["ok"] = True
+except Exception as e:
+    out["ok"] = False
+    out["err"] = f"{type(e).__name__}: {e}"
+print("@@" + json.dumps(out))
+'''
+    r = subprocess.run([sys.executable, "-c", probe, str(out), str(arc)],
+                       capture_output=True, text=True, timeout=300)
+    line = next((x for x in r.stdout.splitlines() if x.startswith("@@")), None)
+    got = json.loads(line[2:]) if line else {
+        "ok": False, "err": (r.stderr or "")[-200:]}
+    _check("23 交付包在封死界面库的子进程里跑通整条安卓路径",
+           got.get("ok"), got.get("err", "")[:110] or "ok")
+    _check("23 交付包实际加载的第三方包只有 numpy",
+           got.get("third") == ["numpy"], f"{got.get('third')}")
+
+    # PC 路径：同一份归档直接喂 ChannelPipeline
+    if got.get("ok"):
+        from srs_cal import hardware as hw
+        from srs_cal.archive import read_header, read_records
+        from srs_cal.chpipe import ChannelPipeline, TimeBase
+        from srs_cal.protocol import FrameStream
+        geom = hw.geometry(
+            gain_correction=np.asarray(CC.GAIN_CORRECTION, float),
+            k=CC.K, b=CC.B, wavelengths_nm=np.asarray(CC.WAVELENGTHS_NM,
+                                                      float))
+        tb = TimeBase()
+        pipes: dict = {}
+        ref: dict = {}
+        t0 = float(read_header(arc).get("t0_perf", 0.0))
+        st = FrameStream()
+        for t_rel, raw in read_records(arc):
+            # ⚠️ 必须走与安卓路径**同样的毫秒量化**再比。
+            #    接口里时刻是按毫秒传的（Java 给 t_host_ms），
+            #    `t*1000/1000` 不是恒等变换 —— 实测它让 TOI 差 5.8e-9。
+            #    那是浮点量化，不是逻辑差异；不在这里对齐，
+            #    「逐位相同」这条判据就永远过不去，而且会把人引去查算法。
+            t_q = (t_rel * 1000.0) / 1000.0
+            for f in st.feed(raw, t_host=t_q):        # 与子进程同一时间轴
+                c = int(f.channel)
+                p = pipes.get(c)
+                if p is None:
+                    p = pipes[c] = ChannelPipeline(
+                        c, geom, wl=np.asarray(CC.WAVELENGTHS_NM, float),
+                        rho=np.asarray(CC.RHO_CM, float), need=20,
+                        kb_calibrated=CC.CALIBRATED, timebase=tb)
+                before = p.last_res
+                p.feed(f, 20)
+                if p.last_res is not None and p.last_res is not before:
+                    ref.setdefault(c, []).append(float(p.last_res.toi))
+        del t0
+        a_side = {int(k): v for k, v in got["toi"].items()}
+        same_all, why = True, ""
+        for c in sorted(set(a_side) | set(ref)):
+            x = np.asarray(ref.get(c, []), float)
+            y = np.asarray([np.nan if v is None else v
+                            for v in a_side.get(c, [])], float)
+            if x.shape != y.shape:
+                same_all, why = False, f"ch{c} 点数 {x.size} vs {y.size}"
+                break
+            if not (np.array_equal(np.isnan(x), np.isnan(y))
+                    and (x.size == 0
+                         or np.max(np.abs(np.nan_to_num(x)
+                                          - np.nan_to_num(y))) == 0.0)):
+                same_all, why = False, f"ch{c} 数值不同"
+                break
+        n_pts = sum(len(v) for v in ref.values())
+        _check("23 安卓路径与 PC 路径的 TOI **逐点逐位相同**",
+               same_all and n_pts > 0,
+               why or f"{arc.name}　{len(ref)} 个通道共 {n_pts} 点")
+
+
 def main() -> int:
     print("=" * 72)
     print("srs_cal 自检 —— 新硬件 (670/770/810/850 nm, ρ=3.0/4.0 cm)")
@@ -2520,7 +2712,8 @@ def main() -> int:
                t15_mbll_decoder, t16_mbll_live,
                t17_derived_quantities, t18_baseline_manager,
                t19_online_ui, t20_acquire_channel,
-               t21_multichannel_pipelines, t22_decoder_standalone):
+               t21_multichannel_pipelines, t22_decoder_standalone,
+               t23_android_bundle):
         fn()
     n_ok = sum(1 for _, ok in _RESULTS if ok)
     print("\n" + "=" * 72)

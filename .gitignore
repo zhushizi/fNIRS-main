@@ -93,3 +93,4 @@ software/srs_cal/原始归档/
 
 # Claude Code 本机配置（变更记录目录要提交，这个不提交）
 .claude/settings.local.json
+software/dist/
