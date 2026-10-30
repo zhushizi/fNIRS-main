@@ -1,0 +1,313 @@
+# fNIRS SRS 解码器 —— 安卓接入说明
+
+> 这份文档和代码在**同一个交付包**里。包由仓库生成，见 `BUNDLE.json`
+> 里的 `source_commit`：现场任何时候都能回答「手机上这份是哪一版」。
+
+---
+
+## 一、放哪
+
+把包里**除本文件与 `BUNDLE.json` 外的全部内容**拷进安卓工程的 Python 源码目录：
+
+```
+app/src/main/python/
+    android_embedded_decode.py      ← 入口，Java 调它
+    srs_cal/                        ← 8 个文件
+    fnirs_pipeline/                 ← 5 个文件
+```
+
+旧的那六个文件（`config.py` / `protocol.py` / `fNIRS_processing.py` /
+`host_tcp_protocol.py` / `algorithm.py` / 旧 `android_embedded_decode.py`）
+**与本包互不冲突**，可以留着；只有 `android_embedded_decode.py` 同名，
+需要覆盖（旧那份是 940/660 单探测器那一代的，见 §七）。
+
+### 依赖
+
+**只需要 `numpy`。** 不需要 pandas / scipy / 任何界面库。
+`build.gradle` 里现有的 `chaquopy { pip { install … } }` 已经包含 numpy，
+**不用改 gradle**。
+
+---
+
+## 二、Java 怎么调
+
+签名与你们现有的完全一致，`EmbeddedDecodeBridge.java` 那一行不用动：
+
+```java
+String reply = Python.getInstance()
+        .getModule("android_embedded_decode")
+        .callAttr("dispatch_message", messageJson)
+        .toString();
+```
+
+返回的是一个 **JSON 数组字符串**，元素是若干条应答消息，可能为空数组 `[]`。
+逐条按 `type` 分发：
+
+```java
+JSONArray arr = new JSONArray(reply);
+for (int i = 0; i < arr.length(); i++) {
+    JSONObject m = arr.getJSONObject(i);
+    JSONObject body = m.getJSONObject("body");
+    switch (m.getString("type")) {
+        case "live_analysis_batch": callback.onLiveAnalysisBatch(body); break;
+        case "hello_ack":           /* 读标定状态，见 §五 */           break;
+        case "command_ack":         /* 基线/AUC 命令的回执 */           break;
+        case "bye_ack":             /* body.stats 里有链路统计 */        break;
+        case "error":               /* 见 §六 */                       break;
+    }
+}
+```
+
+另外三个入口：
+
+| Python 函数 | 用途 |
+|---|---|
+| `get_stats_json() -> String` | 任何时候取链路与标定状态（JSON） |
+| `reset_service()` | **开新一次采集前调**，清掉解码状态与时间原点 |
+| `build_command_hex(run, gear, channel) -> String` | 造指令帧，见 §四 |
+
+---
+
+## 三、消息流程
+
+```
+reset_service()                          ← 新一次采集前
+
+hello          →  hello_ack              ← 握手，顺带拿到标定状态
+serial_data    →  [live_analysis_batch…] ← 每送一批串口字节，可能回 0~N 条
+serial_data    →  [live_analysis_batch…]
+…
+bye            →  [剩余的点…] + bye_ack   ← 收尾，bye_ack.body.stats 是链路统计
+```
+
+### 3.1 `hello`（必须先发）
+
+```json
+{"ver":1,"type":"hello","seq":1,"ts_ms":1730000000000,
+ "body":{"client_id":"android-app"}}
+```
+
+`hello_ack` 的 body 里带着 **`cal_version` / `calibrated` / `cal_channel` /
+`python` / `numpy`** —— 不用等第一个数据包就能知道标定状态和运行环境。
+
+### 3.2 `serial_data`（主通路）
+
+```json
+{"ver":1,"type":"serial_data","seq":2,"ts_ms":…,
+ "body":{"payload_b64":"VaoaAgE…",
+         "byte_len":260,
+         "t_host_ms":123456.789}}
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `payload_b64` | ✅ | 串口原始字节的标准 Base64（不是解析过的帧） |
+| `byte_len` | 可选 | 给了就校验，对不上回 `LENGTH_MISMATCH` |
+| `t_host_ms` | **强烈建议** | **这批字节从串口读到的时刻**，毫秒。见下 |
+
+> ### ⚠️ `t_host_ms` 不给会怎样 —— 读数会系统性偏移
+>
+> 不给则退回 Python 自己的时钟，而那是 JNI 调用那一刻，含 Java 侧的
+> 排队与批处理延迟。暗电平扣除是**按时间**在前后两个暗时隙之间插值的，
+> 时间轴偏了读数就偏。
+>
+> 实测：把同一段数据按"到达即当前时刻"喂进去（155 块在 111 ms 内跑完，
+> 等于把 100 秒压成 0.111 秒），TOI 末值 **83.9631**；
+> 按真实时刻是 **84.1299**。差 0.17 个点。
+>
+> Java 侧在**读串口那一行**取 `SystemClock.elapsedRealtime()` 填进来即可。
+
+> ### ⚠️ 分块别太大
+>
+> 一次调用里的所有帧共用一个时间戳，块越大时间分辨率越粗：
+>
+> | 每块字节 | 帧数 | TOI 末值 |
+> |---|---|---|
+> | 26 | 1 | 84.1299 ← 与 PC 完全一致 |
+> | 130 | 5 | 84.1301 |
+> | 260 | 10 | 84.0587 |
+> | 1040 | 40 | 84.1154 |
+>
+> 差值在 0.07 点以内，远低于噪声底（σ 0.047~0.118），**实用上无所谓**。
+> 按串口自然读到多少就送多少即可，不必刻意攒。
+
+### 3.3 控制命令（安卓 → 解码器）
+
+| type | body | 说明 |
+|---|---|---|
+| `capture_baseline` | — | 各通道各取此刻的值当基线 |
+| `set_baseline_toi` | `{"toi":65.0,"channel":1}` | 手填 TOI 基线，**只作用于该通道** |
+| `reset_auc` | — | AUC 清零 |
+| `set_avg` | `{"n":20}` | 平均窗口（周期数），默认 20 |
+| `heartbeat` | — | 串口安静时把积压的点吐出来 |
+
+都回 `command_ack`：`{"ref_seq":…, "ok":true, "command":"…"}`。
+
+### 3.4 `bye`
+
+回 `bye_ack`，body 里有 `stats`：
+
+```json
+{"n_frames":1544,"n_dropped":0,"n_bad_checksum":0,"n_short_cycles":0,
+ "channels":[1,2],"cycles_by_channel":{"1":65,"2":65},"n_active":2,
+ "calibrated":false,"cal_channel":1,"python":"3.9.23","numpy":"2.0.2"}
+```
+
+`n_dropped` / `n_bad_checksum` 不为零说明串口链路有问题，该查线。
+
+---
+
+## 四、`live_analysis_batch` 的字段
+
+每次反演出一条，**逐点追加**（`replace_full_series:false`），数组长度恒为 1。
+
+```json
+{"ver":1,"type":"live_analysis_batch","seq":90,"ts_ms":1730000012345,
+ "body":{
+   "ok": true,
+   "channel": 1,
+   "times": [97.653],
+   "rso2": [84.1299],
+   "hbo": [11.0847], "hbr": [2.0910],
+   "delta_thb": [-0.0431],
+   "thi": [13.1757], "delta_thi": [-0.0033],
+   "baseline_ready": true,
+   "latest_rso2_pct": 84.1299,
+   "baseline_rso2_pct": 83.8014,
+   "replace_full_series": false,
+   "sample_count": 1,
+   "window_start_s": 97.653, "window_end_s": 97.653,
+   "unit": "uM",
+   "n_cycles": 20,
+   "calibrated": false,
+   "cal_channel": 1,
+   "flags": []
+ }}
+```
+
+| 字段 | 含义 | 与旧版的差别 |
+|---|---|---|
+| `channel` | 采集通道 1~4，**以数据帧回传为准** | 旧版恒 1 |
+| `times` | 数据时刻，秒（相对本次采集第一个样本） | 同 |
+| `rso2` | **TOI，百分数** | 旧版是 MBLL+固定基线的伪绝对，现在是 SRS 真绝对 |
+| `hbo` / `hbr` | SRS 绝对浓度 | 旧版是 ΔHbO/ΔHbR |
+| `delta_thb` / `delta_thi` | 相对基线的变化 | 同 |
+| `thi` | k·tHb 指数，不依赖基线 | 同 |
+| `unit` | `"uM"`（微摩尔） | **旧版是 `"M"`（摩尔），差 10⁶** |
+| `replace_full_series` | `false` = 追加这一点 | 旧版恒 `true`，每秒整段重发 |
+| `cyt` | **不再出现** | 两波长解不出细胞色素，需 ≥4 波长 |
+| `calibrated` | **新增**，见 §五 | — |
+| `cal_channel` | **新增**，见 §五 | — |
+| `flags` | **新增**，物理判据与质量标志（中文串） | — |
+
+没有值的量是 `null`（例如基线还没建立时的 `delta_*`），不是 `0`。
+
+> `replace_full_series` 的整段替换分支**请保留**。安卓重连、改基线后全段
+> 重算、清屏这三种情况仍会置 `true` 并一次性回整段。
+
+---
+
+## 五、⚠️ 两条必须在界面上显形的限制
+
+这两条不标出来，现场一定会把趋势量当可信血氧读数用。
+
+### 5.1 `calibrated: false` —— 不是绝对血氧值
+
+当前标定 `k=1.0 / b=0.0`，即**尚未做降氧定标**。此时 TOI 是**趋势量**：
+变化方向和幅度有意义，绝对数值不代表真实血氧饱和度。
+
+需要合格的动脉阻断实验才能定标。**`calibrated` 为 `false` 时，
+界面上必须有明确提示**（例如读数旁常驻「未标定 · 仅供趋势参考」）。
+
+### 5.2 `cal_channel` —— 别的通道用的是 1 号的标定
+
+四个采集通道当前**共用 1 号通道的标定**。换通道 = 换一整套光学器件，
+增益修正 G(λ) 不跨套件转移。
+
+**`channel != cal_channel` 时，该通道的绝对值不可信**，只能看相对变化。
+界面上同样要标出来。
+
+---
+
+## 六、错误处理
+
+Python 侧**绝不向 Java 抛异常**（JNI 那头只会变成一条没有上下文的崩溃）。
+任何内部错误都包成一条消息返回：
+
+```json
+{"ver":1,"type":"error","seq":0,"ts_ms":…,
+ "body":{"code":"INTERNAL_ERROR","message":"…","traceback":"…"}}
+```
+
+| code | 含义 |
+|---|---|
+| `VERSION_MISMATCH` | `ver` 不是 1 |
+| `INVALID_JSON` | `body` 不是对象 |
+| `NOT_READY` | 没先发 `hello` 就发 `serial_data` |
+| `INVALID_BASE64` | `payload_b64` 不是合法标准 Base64 |
+| `LENGTH_MISMATCH` | `byte_len` 与实际长度不符 |
+| `PAYLOAD_TOO_LARGE` | 单次超过 4 MB |
+| `UNSUPPORTED_TYPE` | 未知的 `type` |
+| `INTERNAL_ERROR` | 其余，`traceback` 里有现场 |
+
+### 线程
+
+`dispatch_message` **内部加了锁**，多线程调用安全。
+但同一次采集请用同一个进程状态；开新采集前调 `reset_service()`。
+
+### 性能
+
+实测解码吞吐 **25,969 帧/s**（PC），而设备双通道才 15.6 帧/s ——
+CPU 占用约 **0.06%**。即便安卓慢 50 倍也只有 3%。
+
+单次 `dispatch_message` 最多返回 **64** 个点，超出的留到下次调用继续吐，
+一个都不丢（防止一次返回撞上 4 MB 消息上限）。
+
+---
+
+## 七、下发指令：**还差一个字节，在 Java 这边**
+
+Python 侧**没有下行通路**（串口在 Java 手里），这里只负责造字节。
+
+你们现有的 `build_command_frame` 造出来是：
+
+```
+55 AA 1A 01 01 C8 00 00 … 00 <校验>
+         ↑  ↑  ↑  ↑
+      帧标识 启停 光强 通道 ← 恒为 0x00
+```
+
+**byte6（通道）恒为 0x00**。而本设备的通道是**累加**的 —— 开了 2 号，
+1 号仍在跑；没有这个字节就没有任何办法单独关掉某一个通道。
+
+用这个代替，不用自己拼：
+
+```java
+String hex = Python.getInstance()
+        .getModule("android_embedded_decode")
+        .callAttr("build_command_hex", true, 100, 2)   // 启动通道2，档位100
+        .toString();
+// "55AA1A010164020000…0082"  → 转成 byte[] 往串口写
+```
+
+| 动作 | 调用 | 产出（前 7 字节） |
+|---|---|---|
+| 启动通道 1，档位 255 | `build_command_hex(true, 255, 1)` | `55 AA 1A 01 01 FF 01` |
+| 启动通道 2，档位 100 | `build_command_hex(true, 100, 2)` | `55 AA 1A 01 01 64 02` |
+| 关闭通道 1 | `build_command_hex(false, 0, 1)` | `55 AA 1A 01 00 00 01` |
+
+**档位是按通道分别生效的**（实测：对 2 号下发档位 100，1 号的读数纹丝不动）。
+
+---
+
+## 八、自检清单（接入后照着过一遍）
+
+1. `hello_ack` 回来了，`numpy` 字段不为空 → Chaquopy 和 numpy 都正常
+2. 送几块 `serial_data` 后开始收到 `live_analysis_batch` → 实时通路通
+3. `body.channel` 与设备实际开的通道一致 → 通道分发正常
+4. `bye_ack.body.stats.n_dropped` 和 `n_bad_checksum` 都是 0 → 串口链路干净
+5. `n_short_cycles` 是 0 → 没丢帧
+6. 界面上能看到 `calibrated=false` 的提示 → §5.1 落实了
+7. 关掉某个通道后，该通道不再有 `live_analysis_batch` → §七 的字节加对了
+
+第 1~5 条有一条不过，先别往下接，把它查清楚 —— 后面出的数都建立在它上面。

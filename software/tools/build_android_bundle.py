@@ -41,6 +41,9 @@ SOFT = Path(__file__).resolve().parents[1]
 # 交付清单。每一项都是实测追踪出来的 —— 封死界面库后把整条链跑一遍，
 # 看 sys.modules 里实际加载了本仓库的哪些文件（见自检 t22 / t23）。
 FILES = [
+    # 接入说明。**跟着代码一起走** —— 文档和它描述的版本分家，就会变成
+    # 这个项目已经吃过亏的那种"描述另一棵树的文档"（见 2026-10-30 记录）。
+    ("android/README_安卓接入.md", "README_安卓接入.md"),
     # 安卓入口：Java 用 Chaquopy 调它的 dispatch_message()
     ("android/android_embedded_decode.py", "android_embedded_decode.py"),
     # 解码器门面
