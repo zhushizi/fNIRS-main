@@ -4,10 +4,10 @@ from pathlib import Path
 import matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np, pandas as pd
-sys.path.insert(0, r"D:\WORK_space\Code_WS\code_localized\fNIRS-main\software")
-sys.path.insert(0, r"D:\WORK_space\Code_WS\code_localized\fNIRS-main\software\tools")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.stdout.reconfigure(encoding="utf-8")
-from srs_reference import attenuation
+from tools.srs_reference import attenuation
 from fnirs_pipeline.srs import (fit_slopes, slope_to_mueff, mua_from_mueff,
                                 mua_to_toi, musp_power_law, MUSP_REF_800, MUSP_EXPONENT)
 from fnirs_pipeline.mbll_core import hemoglobin_extinctions

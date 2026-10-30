@@ -68,8 +68,8 @@ sys.path.insert(0, str(_HERE.parent))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-import ssr_v2                                                    # noqa: E402
-import ssr_validate as S                                         # noqa: E402
+import tools.ssr_v2 as ssr_v2                                    # noqa: E402
+import tools.ssr_validate as S                                   # noqa: E402
 from fnirs_pipeline.mbll import (short_separation_regression,    # noqa: E402
                                  smart_bandpass)
 from fnirs_pipeline.mbll_core import (hemoglobin_extinctions,    # noqa: E402

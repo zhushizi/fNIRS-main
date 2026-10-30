@@ -36,7 +36,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from fnirs_pipeline.mbll_core import hemoglobin_extinctions
 from fnirs_pipeline.srs import SrsGeometry, compute_toi
-from srs_reference import attenuation
+from tools.srs_reference import attenuation
 
 LN10 = np.log(10.0)
 WL = np.array([850.0, 810.0, 770.0, 730.0, 700.0])

@@ -42,7 +42,7 @@ from fnirs_pipeline.mbll_core import (get_dpf,                       # noqa: E40
                                       intensities_to_od_changes)
 from fnirs_pipeline.preprocessing import (prepare_interleaved_dataframe,   # noqa: E402
                                           stack_intensities_for_detector)
-from online_replay import reconstruct                                # noqa: E402
+from tools.online_replay import reconstruct                                # noqa: E402
 
 SURF, INK, INK2, RULE = "#fcfcfb", "#0b0b0b", "#52514e", "#e3e2dd"
 C_OFF, C_ON, C_MID, C_BAD = "#2a78d6", "#eb6834", "#8e5bc9", "#c0392b"

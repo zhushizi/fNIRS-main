@@ -34,7 +34,11 @@ import numpy as np
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent))
-sys.path.insert(0, str(_HERE.parent / "tools"))
+# ⚠️ 这里曾经还有一行 `sys.path.insert(0, _HERE.parent / "tools")`，
+#    配合 t1 里的裸名 `from srs_reference import ...`。运行没问题，但编辑器
+#    做静态分析时不会执行它，于是那个导入一直挂着波浪线 —— 一条长期的假警告
+#    会把真警告淹掉。2026-10-30 改成 `from tools.srs_reference import ...`
+#    （tools 已加 __init__.py 成为正经的包），这行就不需要了。
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
@@ -72,7 +76,7 @@ def tissue_intensity(so2: float = 0.70, thb: float = 60e-6, gain=None):
 def t1_forward_matches_reference() -> None:
     print("\n  1  正演 vs tools/srs_reference.py")
     from srs_cal.forward import reflectance as ours
-    from srs_reference import reflectance as ref
+    from tools.srs_reference import reflectance as ref
     worst = 0.0
     for mua in (0.05, 0.10, 0.15):
         for musp in (5.0, 12.0, 25.0):

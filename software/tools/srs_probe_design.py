@@ -43,7 +43,7 @@ sys.path.insert(0, str(_HERE.parent))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-import srs_mc_layered as M                                     # noqa: E402
+import tools.srs_mc_layered as M                               # noqa: E402
 from fnirs_pipeline.srs import (MUSP_EXPONENT, MUSP_REF_800,   # noqa: E402
                                 mua_from_mueff, mua_to_toi,
                                 musp_power_law, slope_to_mueff)

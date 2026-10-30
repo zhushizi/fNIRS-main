@@ -35,7 +35,7 @@ warnings.filterwarnings("ignore")
 from fnirs_pipeline.mbll import calculate_concentration_series          # noqa: E402
 from fnirs_pipeline.preprocessing import prepare_interleaved_dataframe  # noqa: E402
 from online_android.online_config import OnlineSettings                 # noqa: E402
-from online_replay import reconstruct                                   # noqa: E402
+from tools.online_replay import reconstruct                                   # noqa: E402
 
 REQUIRED = {"Time (s)", "DetectorId", "Wavelength", "Value"}
 _RESULT = _HERE.parent / "result_table"
@@ -71,7 +71,7 @@ def main() -> int:
     a = ap.parse_args()
 
     import dataclasses
-    import online_replay
+    import tools.online_replay as online_replay
     S = OnlineSettings()
     if a.kind or a.taps:
         S = dataclasses.replace(S,

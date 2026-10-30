@@ -42,7 +42,7 @@ from fnirs_pipeline.mbll import (BP_HIGH_HZ, BP_LOW_HZ, BP_ORDER,    # noqa: E40
 from fnirs_pipeline.mbll_core import get_dpf, intensities_to_od_changes  # noqa: E402
 from fnirs_pipeline.preprocessing import (prepare_interleaved_dataframe,  # noqa: E402
                                           stack_intensities_for_detector)
-from online_filter_sweep import fir_taps_for                          # noqa: E402
+from tools.online_filter_sweep import fir_taps_for                          # noqa: E402
 
 SURF, INK, INK2, RULE = "#fcfcfb", "#0b0b0b", "#52514e", "#e3e2dd"
 C_REF, C_IIR, C_FIR, C_MOV = "#2a78d6", "#c0392b", "#1baf7a", "#a86a12"

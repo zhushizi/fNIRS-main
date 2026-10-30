@@ -61,10 +61,10 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, ".")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.stdout.reconfigure(encoding="utf-8")
 
-import ssr_validate as S
+import tools.ssr_validate as S
 from fnirs_pipeline.mbll import short_separation_regression, smart_bandpass
 from fnirs_pipeline.mbll_core import hemoglobin_extinctions, intensities_to_od_changes
 

@@ -139,8 +139,8 @@ TRUTH_HBO = 0.660          # μM，100% 档注入真值
 # ---------------------------------------------------------------------------
 def stage_ours() -> None:
     """base 环境：跑本项目管线，存每个 (被试, 通道) 的 no_ssr / ssr_good 峰值。"""
-    import ssr_v2
-    import ssr_validate as S
+    import tools.ssr_v2 as ssr_v2
+    import tools.ssr_validate as S
 
     import numpy as _np
     from fnirs_pipeline.mbll import short_separation_regression, smart_bandpass

@@ -148,7 +148,7 @@ def read_toi(det_id_all, ppath_all, sto2_layers, thb) -> float:
 # ---------------------------------------------------------------------------
 def validate() -> int:
     """均匀介质：MC 正演的斜率 vs Farrell-Patterson 解析解。先验 MC 本身没搭错。"""
-    from srs_reference import attenuation
+    from tools.srs_reference import attenuation
     from fnirs_pipeline.srs import fit_slopes, slope_to_mueff
 
     print("=" * 76)

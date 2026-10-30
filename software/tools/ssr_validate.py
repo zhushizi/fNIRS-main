@@ -42,7 +42,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-sys.path.insert(0, r"D:\WORK_space\Code_WS\code_localized\fNIRS-main\software")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.stdout.reconfigure(encoding="utf-8")
 
 from fnirs_pipeline.mbll import short_separation_regression, smart_bandpass

@@ -6,11 +6,10 @@ from pathlib import Path
 import numpy as np
 from scipy.io import loadmat
 
-sys.path.insert(0, '.')
-sys.path.insert(0, r"D:\WORK_space\Code_WS\code_localized\fNIRS-main\software")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.stdout.reconfigure(encoding="utf-8")
 
-import match_epo as M
+import tools.match_epo as M
 
 HERE = M.HERE
 

@@ -40,7 +40,7 @@ warnings.filterwarnings("ignore")
 from fnirs_pipeline.mbll import calculate_concentration_series          # noqa: E402
 from fnirs_pipeline.preprocessing import prepare_interleaved_dataframe  # noqa: E402
 from online_android.online_config import OnlineSettings                 # noqa: E402
-from online_replay import reconstruct                                   # noqa: E402
+from tools.online_replay import reconstruct                                   # noqa: E402
 
 SURF, INK, INK2, RULE = "#fcfcfb", "#0b0b0b", "#52514e", "#e3e2dd"
 C_OFF, C_ON, C_RAW, C_WARM = "#2a78d6", "#eb6834", "#c9a227", "#c0392b"

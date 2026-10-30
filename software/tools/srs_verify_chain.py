@@ -40,7 +40,7 @@ from fnirs_pipeline.srs import (                                     # noqa: E40
     MUSP_EXPONENT, MUSP_REF_800, SrsGeometry, compute_toi, fit_slopes,
     mua_from_mueff, mua_to_toi, musp_power_law, slope_to_mueff, to_attenuation,
 )
-from srs_reference import attenuation, reflectance, toi as ref_toi   # noqa: E402
+from tools.srs_reference import attenuation, reflectance, toi as ref_toi   # noqa: E402
 
 LN10 = np.log(10.0)
 WL = np.array([850.0, 810.0, 770.0, 730.0, 700.0])   # 与 config.mbll_wavelengths_nm 一致
