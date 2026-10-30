@@ -76,6 +76,10 @@ exports/*
 *.csv
 # but don’t ignore the CSV files in software/sample_data
 !software/sample_data/*.csv
+# 消光系数表是**物理常数**，不是测量数据 —— 被上面那条 *.csv 吃掉之后，
+# 它只存在于原作者那台机器上，克隆仓库跑不起反演（2026-10-30 实测
+# FileNotFoundError）。解码链现在读同目录生成的 .py，CSV 作为数值源头入库。
+!software/fnirs_pipeline/tables/*.csv
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

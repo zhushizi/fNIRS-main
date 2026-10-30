@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import warnings
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 _TABLES_DIR = Path(__file__).resolve().parent / "tables"
 
@@ -51,20 +51,53 @@ def intensities_to_od_changes(
     return delta_od
 
 
+def read_extinction_csv(table: str = "wray") -> np.ndarray:
+    """直接从 CSV 读消光系数表，返回 (n, 3) 的 [波长, HbO, HbR]。
+
+    **数值源头**，但解码链不走这条路 —— 见下面 `hemoglobin_extinctions`。
+    自检 t22 用它把代码内的表核一遍，确保两边没分叉。
+    用标准库 `csv` 而不是 pandas：这个函数会被自检调用，而自检
+    不该把 pandas 拖进来。
+    """
+    import csv
+
+    ex_path = _TABLES_DIR / f"{table}.csv"
+    with ex_path.open(encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    return np.array([[float(r["lambda"]), float(r["hbo"]), float(r["hbr"])]
+                     for r in rows], dtype=float)
+
+
 def hemoglobin_extinctions(
     wavelengths: list[float],
     table: str = "wray",
 ) -> np.ndarray:
     """
-    读取 HbO/HbR 摩尔消光系数表并插值到目标波长。
+    HbO/HbR 摩尔消光系数，插值到目标波长。
 
     返回 shape (n_wavelengths, 2)，列顺序为 [hbo, hbr]。
+
+    ⚠️ 2026-10-30 起读的是**代码内常驻**的 `tables/<table>.py`，
+       不再 `pd.read_csv`。两个理由都是实打实的问题：
+
+       ① `.gitignore` 的 `*.csv` 把 `tables/wray.csv` 排除在版本控制外了。
+          也就是说这张「整个 TOI 计算都依赖的物理常数表」只存在于原作者
+          那台机器上 —— 把仓库导出到别处当场 FileNotFoundError。
+          （CSV 现已加例外规则入库，但依赖落在 .py 上更稳。）
+       ② 解码链要交付安卓端。读一张 124 行的常数表不值得拖一个 pandas
+          进来，也不该随包带数据文件。
+
+       数值**一个没动**：.py 由 CSV 生成，自检 t22 两边逐位核对。
     """
-    ex_path = _TABLES_DIR / f"{table}.csv"
-    ex_df = pd.read_csv(ex_path)
-    table_wls = ex_df["lambda"].to_numpy(dtype=float)
-    hbo = ex_df["hbo"].to_numpy(dtype=float)
-    hbr = ex_df["hbr"].to_numpy(dtype=float)
+    try:
+        mod = importlib.import_module(f".tables.{table}", __package__)
+    except ModuleNotFoundError as e:                       # noqa: BLE001
+        raise ValueError(
+            f"没有消光系数表 {table!r}。若刚加了 {table}.csv，"
+            f"先跑 tools/gen_extinction_table.py {table} 生成 .py") from e
+    table_wls = np.asarray(mod.WAVELENGTH_NM, dtype=float)
+    hbo = np.asarray(mod.HBO, dtype=float)
+    hbr = np.asarray(mod.HBR, dtype=float)
     return np.column_stack(
         [
             np.interp(wavelengths, table_wls, hbo),

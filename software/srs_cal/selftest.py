@@ -2341,6 +2341,122 @@ def t21_multichannel_pipelines() -> None:
         w.close()
 
 
+def t22_decoder_standalone() -> None:
+    """22 解码链可独立交付：不拖界面库、不依赖 pandas、常数表在代码里。
+
+    2026-10-30 新增，为交付安卓端做的解耦。盯三件事：
+
+    ① **导入路径上不许出现界面库**。改之前 `import fnirs_pipeline.srs` 会顺着
+       `__init__.py → capture.py → online_android/__init__.py → live_plotter.py`
+       把 pyqtgraph/PyQt5 拖进来 —— 而 srs.py 是纯算术的反演核心。
+       安卓上没有、也不该有 PyQt。
+    ② **消光系数表不许再靠那个 CSV**。`.gitignore` 的 `*.csv` 把
+       `tables/wray.csv` 排除在版本控制外了，整张「TOI 计算依赖的物理常数表」
+       只存在于原作者那台机器上 —— 把仓库导出到别处当场 FileNotFoundError。
+       现在读代码内的 `tables/wray.py`，而本用例拿 CSV 把它逐位核一遍。
+    ③ **数值一个没动**。解耦只许换读法，不许改数。
+
+    ⚠️ 这个用例在**子进程**里跑。父进程早就 import 过 PyQt5 了（t19~t21 都要
+       界面），在同一个进程里拦截毫无意义 —— 模块已经在 sys.modules 里。
+    """
+    print("\n[22] 解码链可独立交付（无界面库 / 无 pandas）")
+    import json
+    import subprocess
+
+    import numpy as np
+
+    from fnirs_pipeline.mbll_core import hemoglobin_extinctions
+    from fnirs_pipeline.mbll_core import read_extinction_csv
+
+    here = Path(__file__).resolve().parents[1]      # software/
+    # 子进程里：封死界面库与 pandas，再把整条解码链导一遍并跑一段真实归档
+    probe = r'''
+import sys, json
+BLOCK = ("PyQt5", "pyqtgraph", "matplotlib", "tkinter", "pandas")
+class _Block:
+    def find_module(self, name, path=None):
+        return self if name.split(".")[0] in BLOCK else None
+    def load_module(self, name):
+        raise ImportError("blocked:" + name)
+sys.meta_path.insert(0, _Block())
+out = {}
+try:
+    import numpy as np
+    from srs_cal.protocol import FrameStream
+    from srs_cal.darksub import DarkSubtractor
+    from srs_cal.robust import aggregate
+    from srs_cal.quality import QualityMonitor
+    from srs_cal.chpipe import ChannelPipeline, TimeBase
+    from srs_cal import hardware as hw
+    from fnirs_pipeline.srs import compute_toi, BaselineManager
+    out["import_ok"] = True
+    out["third"] = sorted(m for m in
+                          ("numpy", "scipy", "pandas", "PyQt5", "pyqtgraph",
+                           "matplotlib", "serial", "openpyxl")
+                          if m in sys.modules)
+    E = __import__("fnirs_pipeline.mbll_core", fromlist=["x"]
+                   ).hemoglobin_extinctions([670.0, 770.0])
+    out["ext"] = E.tolist()
+    geom = hw.geometry(gain_correction=np.array([-0.1, -0.1]), k=1.0, b=0.0,
+                       wavelengths_nm=hw.WAVELENGTHS_ACTIVE_NM)
+    p = ChannelPipeline(1, geom, wl=hw.WAVELENGTHS_ACTIVE_NM, rho=hw.RHO_CM,
+                        need=2, kb_calibrated=False, timebase=TimeBase())
+    out["pipeline_ok"] = True
+except Exception as e:
+    out["import_ok"] = out.get("import_ok", False)
+    out["err"] = f"{type(e).__name__}: {e}"
+print("@@" + json.dumps(out))
+'''
+    r = subprocess.run([sys.executable, "-c", probe], cwd=str(here),
+                       capture_output=True, text=True, timeout=180)
+    line = next((ln for ln in r.stdout.splitlines() if ln.startswith("@@")),
+                None)
+    got = json.loads(line[2:]) if line else {"err": (r.stderr or "")[-180:]}
+    _check("22 封死 PyQt5/pyqtgraph/matplotlib/pandas 后，整条解码链仍能导入",
+           got.get("import_ok") and got.get("pipeline_ok"),
+           got.get("err", "")[:110] or "ok")
+    _check("22 解码链拉进来的第三方包只有 numpy",
+           got.get("third") == ["numpy"], f"{got.get('third')}")
+
+    # --- 常数表：代码内的 vs CSV，必须逐位相同 --------------------------
+    from fnirs_pipeline.tables import wray as _wray
+    tab = np.asarray(_wray.TABLE, dtype=float)
+    try:
+        csv_tab = read_extinction_csv("wray")
+        _check("22 代码内的消光系数表与 CSV 逐位相同（手改 .py 会被抓出来）",
+               tab.shape == csv_tab.shape and np.array_equal(tab, csv_tab),
+               f"{tab.shape[0]} 行 vs {csv_tab.shape[0]} 行")
+    except FileNotFoundError:
+        # CSV 不在也不该让解码链失效 —— 那正是把表搬进代码的理由
+        _check("22 CSV 不在时解码链照常工作（表已在代码里）",
+               tab.shape[0] > 100, f"代码内 {tab.shape[0]} 行")
+
+    # --- 数值一个没动 ---------------------------------------------------
+    # 这四个数是交付安卓时唯一要带的消光系数（当前两波长配置）
+    E = hemoglobin_extinctions([670.0, 770.0])
+    _check("22 670/770 的四个消光系数与解耦前完全一致",
+           E.shape == (2, 2)
+           and [round(float(x), 6) for x in E.ravel()]
+           == [427.0, 3043.0, 701.0, 1425.0],
+           f"HbO {E[0,0]:.1f}/{E[1,0]:.1f}　HbR {E[0,1]:.1f}/{E[1,1]:.1f}")
+    if got.get("ext"):
+        _check("22 子进程（无 pandas）算出的消光系数与主进程相同",
+               np.array_equal(np.asarray(got["ext"], float), E))
+
+    # --- 惰性 __init__ 没有破坏既有调用方 --------------------------------
+    import fnirs_pipeline as _fp
+    _check("22 `from fnirs_pipeline import X` 老写法仍可用（PEP 562 惰性）",
+           callable(getattr(_fp, "run_pipeline", None))
+           and callable(getattr(_fp, "prepare_interleaved_dataframe", None)))
+    try:
+        _fp.不存在的名字                                   # noqa: B018
+        ok_attr = False
+    except AttributeError:
+        ok_attr = True
+    _check("22 取不存在的属性仍报 AttributeError（不是静默返回 None）",
+           ok_attr)
+
+
 def main() -> int:
     print("=" * 72)
     print("srs_cal 自检 —— 新硬件 (670/770/810/850 nm, ρ=3.0/4.0 cm)")
@@ -2355,7 +2471,7 @@ def main() -> int:
                t15_mbll_decoder, t16_mbll_live,
                t17_derived_quantities, t18_baseline_manager,
                t19_online_ui, t20_acquire_channel,
-               t21_multichannel_pipelines):
+               t21_multichannel_pipelines, t22_decoder_standalone):
         fn()
     n_ok = sum(1 for _, ok in _RESULTS if ok)
     print("\n" + "=" * 72)
