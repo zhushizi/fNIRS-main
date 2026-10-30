@@ -1301,10 +1301,20 @@ class OnlineWindow(QtWidgets.QWidget):
         # 这一行正该说清「在等什么」。
         self._refresh_bars()
         self._refresh_chan_label()
+        # ⚠️ TOI 叠图画的是**所有通道**，与当前在看哪个无关 —— 必须放在下面
+        #    那个早退之前。放在后面的话，一旦切到还没出值的通道，别的通道
+        #    的曲线就会停在原地不动（它们明明还在算）。
+        self._draw_toi_overlay()
         # 搬进 ChannelPipeline 后，「还没出过值」是 last_res is None
         # （改造前是"属性根本不存在"，由 _reset 里的 __dict__.pop 造出来）。
         # 两者语义相同，但 hasattr 对 property 恒为真，必须改成 None 判断。
         if self.last_res is None:
+            # ⚠️ 必须先把读数清掉再早退。改造前换通道会 _reset()，顺带把
+            #    大数字和格子抹成「—」；现在切视角不清屏，不抹的话
+            #    **上一个通道的数字会原样留在屏上**，而曲线区同时显示
+            #    「攒第一个平均窗 6/20」—— 一边说在攒、一边给着读数，
+            #    看的人只会信那个数字。2026-10-30 用户实测发现。
+            self._blank_readouts()
             self._refresh_wait()
             return
         self.txt_toi.setVisible(False)
@@ -1346,21 +1356,6 @@ class OnlineWindow(QtWidgets.QWidget):
                 it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
                 self.tbl.setItem(j, c, it)
 
-        # TOI 叠图：**每个通道各一条**，各用自己的时间轴（共享原点）。
-        # 不能共用当前通道的 ts —— 各通道的点数可能差一两个（扣暗要等
-        # 下一个暗时隙，谁先到谁先出点），长度对不上 setData 会报错。
-        for c, cur in self.c_toi_ch.items():
-            p = self.pipes.get(c)
-            if p is None or not p.t_hist:
-                cur.setData([], [])
-                continue
-            n = min(len(p.t_hist), len(p.toi_hist))
-            # connect="finite"：通道停一下再开会在历史里留一个 NaN，
-            # 直连会画出一条横跨空档的假斜线。
-            cur.setData(np.fromiter(p.t_hist, float, len(p.t_hist))[:n],
-                        np.fromiter(p.toi_hist, float, len(p.toi_hist))[:n],
-                        connect="finite")
-
         if self.t_hist:
             ts = np.fromiter(self.t_hist, float, len(self.t_hist))
             for w, c in self.c_mua.items():
@@ -1384,6 +1379,44 @@ class OnlineWindow(QtWidgets.QWidget):
             self.p_toi.setXRange(lo, max(ts[-1], lo + 1.0), padding=0.01)
 
         self._refresh_derived()
+
+    def _draw_toi_overlay(self) -> None:
+        """TOI 叠图：**每个通道各一条**，各用自己的时间轴（共享原点）。
+
+        不能共用当前通道的 ts —— 各通道的点数可能差一两个（扣暗要等
+        下一个暗时隙，谁先到谁先出点），长度对不上 setData 会报错。
+        """
+        for c, cur in self.c_toi_ch.items():
+            p = self.pipes.get(c)
+            if p is None or not p.t_hist:
+                cur.setData([], [])
+                continue
+            n = min(len(p.t_hist), len(p.toi_hist))
+            # connect="finite"：通道停一下再开会在历史里留一个 NaN，
+            # 直连会画出一条横跨空档的假斜线。
+            cur.setData(np.fromiter(p.t_hist, float, len(p.t_hist))[:n],
+                        np.fromiter(p.toi_hist, float, len(p.toi_hist))[:n],
+                        connect="finite")
+
+    def _blank_readouts(self) -> None:
+        """把「当前查看通道」的读数全部抹成「—」。
+
+        用在该通道**还没出过值**的时候。只动显示，不动任何数据 ——
+        别的通道照常在后台算，TOI 叠图也照常画（它在早退之前）。
+
+        要抹的是 `_refresh` 在早退之后会写的每一处：大数字、八个格子、
+        副标题、波长表，以及除 TOI 叠图外的全部曲线。少抹一处，那一处
+        就会留着上一个通道的值 —— 而屏上同时写着「在攒第一个平均窗」。
+        """
+        self.lbl_toi.setText("—")
+        self.lbl_toi.setStyleSheet("color:#888")
+        for lab in self.cells.values():
+            lab.setText("—")
+        self.lbl_sub.setText("")
+        self.tbl.clearContents()
+        for c in (self.c_thi, self.c_auc, self.c_bl_line, self.c_auc_line,
+                  *self.c_rel.values(), *self.c_mua.values()):
+            c.setData([], [])
 
     def _fill_cells(self) -> None:
         """把各量填进格子。没有基线时相对量那几格显示「—」。"""
@@ -1410,9 +1443,28 @@ class OnlineWindow(QtWidgets.QWidget):
         """
         n = min((len(d) for d in self.win.values()), default=0)
         need = self._need
-        self.p_toi.setXRange(0, max(need, 1), padding=0)
-        self.p_toi.setYRange(0, 100, padding=0)
-        self.txt_toi.setPos(need / 2.0, 50.0)
+        # ⚠️ 坐标轴只有在**一条曲线都没有**时才劫持成「0~需要的周期数」。
+        #    这个写法是单通道时代的：那时图上本来就只有当前通道一条，
+        #    没出值就等于空图，轴怎么摆都行。现在 TOI 图叠着所有通道 ——
+        #    切到一个还在攒的通道就把轴按成 0~20，会让别的通道那条
+        #    （实测在 29~117 s）整个跑到视野外，看起来像"数据没了"。
+        #    2026-10-30 用户实测发现。
+        others = [p for c, p in self.pipes.items()
+                  if c != self._view_ch and p.t_hist]
+        if others:
+            lo = min(p.t_hist[0] for p in others)
+            hi = max(p.t_hist[-1] for p in others)
+            span = SPAN_CHOICES[self.cmb_span.currentIndex()][1]
+            if span is not None:
+                lo = max(lo, hi - span)
+            self.p_toi.setXRange(lo, max(hi, lo + 1.0), padding=0.01)
+            self.p_toi.enableAutoRange(axis="y")
+            self.txt_toi.setPos((lo + max(hi, lo + 1.0)) / 2.0,
+                                self.p_toi.viewRange()[1][1])
+        else:
+            self.p_toi.setXRange(0, max(need, 1), padding=0)
+            self.p_toi.setYRange(0, 100, padding=0)
+            self.txt_toi.setPos(need / 2.0, 50.0)
         # 一帧都没收到本通道的 —— 这不是「在攒」，是「没有」，要分开说
         mine, other = self._chan_counts()
         if other and not mine:

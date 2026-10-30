@@ -2224,6 +2224,51 @@ def t21_multichannel_pipelines() -> None:
            sw._view_ch == 1 and sw.c_toi is sw.c_toi_ch[1]
            and len(sw.toi_hist) == n1_before)
 
+    # --- ⑦b 切到「还没出值」的通道：读数必须抹掉，别的通道的曲线必须还在 ---
+    # 2026-10-30 用户实测发现的两个连锁问题：
+    #   ① `_refresh` 在 `last_res is None` 时早退，而早退之前不抹读数 ——
+    #      于是大数字和八个格子**留着上一个通道的值**，同时曲线区写着
+    #      「攒第一个平均窗 6/20」。一边说在攒、一边给着读数，看的人只会
+    #      信那个数字。改造前换通道会 _reset() 顺带抹掉，改成纯视角切换后没人抹了。
+    #   ② `_refresh_wait` 为了放进度文字，把 x 轴按成「0~需要的周期数」。
+    #      单通道时代图上本来就只有一条，怎么摆都行；现在 TOI 是叠图，
+    #      这一摆就把别的通道那条（实测在 29~117 s）整个推出视野。
+    sw2 = run(interleave(0, N_CYC))
+    sw2._refresh()
+    n1 = len(sw2.pipes[1].toi_hist)
+    x_before, _ = sw2.c_toi_ch[1].getData()
+    _check("21 前提：ch1 已出值，叠图上看得见它",
+           n1 > 0 and x_before is not None and len(x_before) == n1,
+           f"ch1 {n1} 点，叠图可见 "
+           f"{0 if x_before is None else len(x_before)} 点")
+    # 给 ch3 喂几个周期 —— 不够 need，攒不满，出不了值
+    sw2._on_frames(frames(0, 3, 3))
+    sw2.cmb_chan.setCurrentIndex(sw2.cmb_chan.findData(3))
+    sw2._refresh()
+    _check("21 切到还没出值的通道：该通道有帧但没结果",
+           sw2.pipes[3].n_frames > 0 and sw2.pipes[3].last_res is None
+           and len(sw2.pipes[3].toi_hist) == 0,
+           f"ch3 {sw2.pipes[3].n_frames} 帧，TOI {len(sw2.pipes[3].toi_hist)} 点")
+    cells = [v.text() for v in sw2.cells.values()]
+    _check("21 大数字与八个格子全抹成「—」（不留上一个通道的值）",
+           sw2.lbl_toi.text() == "—"
+           and all(v in ("—", "") for v in cells),
+           f"大数字 {sw2.lbl_toi.text()!r}，"
+           f"非空格子 {[v for v in cells if v not in ('—', '')][:3]}")
+    _check("21 曲线区同时在说「在攒」（两处口径不能打架）",
+           sw2.txt_toi.isVisible()
+           and "攒第一个平均窗" in sw2.txt_toi.toPlainText())
+    x_after, _ = sw2.c_toi_ch[1].getData()
+    _check("21 ch1 的曲线仍留在叠图上，没被进度条的坐标轴挤出视野",
+           x_after is not None and len(x_after) == n1,
+           f"切之前可见 {len(x_before)} 点，切之后 "
+           f"{0 if x_after is None else len(x_after)} 点")
+    sw2.cmb_chan.setCurrentIndex(sw2.cmb_chan.findData(1))
+    sw2._refresh()
+    _check("21 切回 ch1：读数恢复，不用重新攒",
+           sw2.lbl_toi.text() != "—" and len(sw2.pipes[1].toi_hist) == n1,
+           f"大数字 {sw2.lbl_toi.text()}，ch1 仍 {len(sw2.pipes[1].toi_hist)} 点")
+
     # --- ⑧ 停一个通道：历史留着、画一道断口，而不是清掉 ------------------
     # ⚠️ 起始状态要显式摆正：构造时只有 1 号的复选框是勾上的，
     #    直接 setChecked(False) 是空操作、不发信号、什么都不会发生。
@@ -2340,7 +2385,7 @@ def t21_multichannel_pipelines() -> None:
                both2.cmb_chan.findData(2)) or True)
            and both2.c_toi is both2.c_toi_ch[2])
 
-    for w in (solo, both, both2, odd, sw, w2, w3):
+    for w in (solo, both, both2, odd, sw, sw2, w2, w3):
         w.worker = None
         w.close()
 
