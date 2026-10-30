@@ -140,9 +140,22 @@ bye            →  [剩余的点…] + bye_ack   ← 收尾，bye_ack.body.stat
 | `reset_auc` | — | AUC 清零，参考点取当前基线的 TOI |
 | `set_avg` | `{"n":20}` | 平均窗口（周期数），默认 20 |
 | `heartbeat` | — | 串口安静时把积压的点吐出来 |
+| `error` | 任意 | 安卓上报自己那侧的错误。解码器**收下但不回**（返回空数组），只作记录 |
 
-都回 `command_ack`：`{"ref_seq":…, "ok":true, "command":"…"}`。
-`ok:false` 时 `message` 里有原因。
+前五种都回 `command_ack`：`{"ref_seq":…, "ok":true, "command":"…"}`。
+`ok:false` 时 `message` 里有原因 —— 例如还没有浓度基线就发
+`set_baseline_toi`（见 §3.4）。
+
+### 上行消息一览（共 9 种）
+
+`hello`、`serial_data`、`heartbeat`、`capture_baseline`、
+`set_baseline_toi`、`reset_auc`、`set_avg`、`bye`、`error`。
+
+其余任何 type 都回 `error`，code 为 `UNSUPPORTED_TYPE`。
+
+### 下行消息一览（共 5 种）
+
+`hello_ack`、`live_analysis_batch`、`command_ack`、`bye_ack`、`error`。
 
 基线与 AUC 的语义比较绕，单列一节 —— 见 §3.4。
 
