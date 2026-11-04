@@ -22,6 +22,13 @@ Java 通过 Chaquopy 调 `dispatch_message()`，传入与现有 Host TCP Protoco
    · `cal_channel`       —— 四通道共用 1 号的标定，
                             `channel != cal_channel` 时绝对值不可信
    不标出来，现场一定会把趋势量当可信血氧读数用。
+
+⚠️ 还有一条在 `hello_ack` 里（不在每个包里，因为它一次会话不变）：
+   · `cal_unit`          —— 这份 G(λ) 属于**哪一个物理探头/整机**。
+                            G 修的是两个探测器之间的增益失配，是单台器件的
+                            装配属性，**不跨机器转移**。null = 标定 JSON 没记，
+                            现场无法回查「手机上这份 G 是哪台机器的」。
+   量产时若仍是 null，第二台机器会用第一台的 G —— 不报错，只是悄悄偏。
 """
 from __future__ import annotations
 
@@ -91,7 +98,7 @@ class EmbeddedDecodeService:
                 # 握手就把标定状态告诉安卓，不用等第一个数据包
                 **{k: self._decoder.stats()[k]
                    for k in ("cal_version", "calibrated", "cal_channel",
-                             "python", "numpy")},
+                             "cal_unit", "python", "numpy")},
             }))
         elif mtype == "serial_data":
             out.extend(self._ingest_serial_data(body, seq))

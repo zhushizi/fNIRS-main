@@ -88,7 +88,8 @@ bye            →  [剩余的点…] + bye_ack   ← 收尾，bye_ack.body.stat
 ```
 
 `hello_ack` 的 body 里带着 **`cal_version` / `calibrated` / `cal_channel` /
-`python` / `numpy`** —— 不用等第一个数据包就能知道标定状态和运行环境。
+`cal_unit` / `python` / `numpy`** —— 不用等第一个数据包就能知道标定状态和
+运行环境。`cal_unit` 见 §5.3。
 
 ### 3.2 `serial_data`（主通路）
 
@@ -236,7 +237,8 @@ AUC            = ∫ max(警戒线 − TOI, 0) dt     ← 单位 %·min，字段
 ```json
 {"n_frames":1544,"n_dropped":0,"n_bad_checksum":0,"n_short_cycles":0,
  "channels":[1,2],"cycles_by_channel":{"1":65,"2":65},"n_active":2,
- "calibrated":false,"cal_channel":1,"python":"3.9.23","numpy":"2.0.2"}
+ "calibrated":false,"cal_channel":1,"cal_unit":null,
+ "python":"3.9.23","numpy":"2.0.2"}
 ```
 
 `n_dropped` / `n_bad_checksum` 不为零说明串口链路有问题，该查线。
@@ -350,6 +352,29 @@ AUC            = ∫ max(警戒线 − TOI, 0) dt     ← 单位 %·min，字段
 
 **`channel != cal_channel` 时，该通道的绝对值不可信**，只能看相对变化。
 界面上同样要标出来。
+
+### 5.3 `cal_unit` —— 这份标定属于哪一台机器
+
+在 `hello_ack` 里给（一次会话不变，不随每个包重复）。
+
+上一节那条「G(λ) 不跨套件转移」的理由再往上一层就是：**G 也不跨机器转移。**
+它修的是两个探测器之间的增益失配 —— 那是单台器件的**装配属性**，不是型号属性。
+
+`cal_unit` 是这份 G 所属的物理探头/整机编号。
+
+> ⚠️ **当前为 `null`** —— 标定 JSON 里没有记录。
+> 也就是说现在无法回答「手机上这份 G 是哪台机器标出来的」。
+
+对安卓端的影响：
+
+- **现在只有一台机器，没有实际风险。**
+- **量产时如果还是 `null`，第二台机器会用第一台的 G** —— 不报错，不越界，
+  只是读数悄悄偏掉。这比报错危险。
+- 所以安卓端建议：**`cal_unit` 为 `null` 时在工程/调试界面上提示一下**，
+  别让它无声无息地过去。正式界面不用显示（它不是给临床看的）。
+
+解决方向有两条，由 PC 侧决定，安卓侧只需知道结论：
+**一机一包**（每台机器装自己的包），或**由设备上报 G**（需固件加读回通路）。
 
 ---
 

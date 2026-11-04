@@ -300,6 +300,10 @@ class Decoder:
                 "cal_version": CAL.VERSION,
                 "calibrated": CAL.CALIBRATED,
                 "cal_channel": CAL.CAL_CHANNEL,
+                # 这份 G(λ) 属于哪个物理探头。G 是单台器件的装配属性，
+                # 不跨机器转移 —— null 表示标定 JSON 没记，现场无法回查
+                # 「手机上这份 G 是哪台机器的」。见 calibration_const.CAL_UNIT。
+                "cal_unit": CAL.CAL_UNIT,
                 # 运行环境：安卓上 numpy 是哪一版，装上就能看见
                 "python": sys.version.split()[0],
                 "numpy": np.__version__,

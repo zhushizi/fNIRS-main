@@ -63,6 +63,7 @@ CAL_DIR = _HERE / "标定参数"      # 标定 json 都放这里，由 run_srs_v
 DEFAULT_CAL = "标定_v5_探头优化_双波长.json"
 sys.path.insert(0, str(_HERE.parent))
 
+from srs_cal import calibration_const as CAL             # noqa: E402
 from srs_cal import hardware as hw                       # noqa: E402
 from srs_cal.acquire import (BAUDRATES, BRIGHTNESS_SETTLE_MS,    # noqa: E402
                              DEFAULT_GEAR, DEFAULT_PORT,
@@ -1021,10 +1022,17 @@ class OnlineWindow(QtWidgets.QWidget):
         # 2026-10-29 起四个通道共用 1 号的标定（用户决定），所以非 1 号通道
         # 屏上那个 TOI 是拿别人的 G(λ) 算出来的，**绝对值不可信**。
         # 这比「没有数据」更隐蔽：没数据看得见，算错的数看不见。
+        #
+        # ⚠️ 2026-11-04：这里原先写的是 `CHANNEL_MIN`。它恒等于 1，与
+        #    `CAL_CHANNEL` 今天同值，所以行为一直是对的 —— 但语义不同：
+        #    `CHANNEL_MIN` 是**协议允许的最小通道号**，`CAL_CHANNEL` 是
+        #    **这份标定按哪个通道标的**。把 CAL_CHANNEL 改成 2，旧写法会
+        #    继续放过通道 1 而警告通道 2，正好警告反。改为取同一个源头。
+        cal_ch = int(CAL.CAL_CHANNEL)
         self.lbl_chan.setText(
-            "" if ch == CHANNEL_MIN
+            "" if ch == cal_ch
             else f"⚠ 通道 {ch}：标定 {self.cal.doc.get('version', '?')} "
-                 f"是按通道 {CHANNEL_MIN} 标的，绝对值不可信（相对变化仍可看）")
+                 f"是按通道 {cal_ch} 标的，绝对值不可信（相对变化仍可看）")
         self.lbl_chan.setStyleSheet("color:#8a5a00")
 
     # ------------------------------------------------------------------

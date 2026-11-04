@@ -2551,6 +2551,15 @@ def t23_android_bundle() -> None:
     _check("23 k=1/b=0 时 CALIBRATED 为假（TOI 是趋势量不是绝对血氧值）",
            CC.CALIBRATED is (not (CC.K == 1.0 and CC.B == 0.0)),
            f"calibrated={CC.CALIBRATED}")
+    # G(λ) 是单台器件的装配属性，不跨机器转移。所以「这份 G 属于哪台机器」
+    # 必须和 G 本身同源，不能一个来自 JSON、一个来自谁的记忆。
+    # 现在 JSON 里没有 "unit"，CAL_UNIT 应当忠实地是 None —— 让缺口显形，
+    # 而不是悄悄缺席。补了 "unit" 之后这条断言会自动跟着变。
+    _check("23 CAL_UNIT 与 JSON 的 \"unit\" 同源（G 属于哪台机器可回查）",
+           CC.CAL_UNIT == cal_json.get("unit"),
+           f"CAL_UNIT={CC.CAL_UNIT!r}　JSON unit={cal_json.get('unit')!r}"
+           + ("　← JSON 未记录探头编号，量产前必须补"
+              if CC.CAL_UNIT is None else ""))
 
     # --- ② 生成交付包并校验 ----------------------------------------------
     sys.path.insert(0, str(here / "tools"))

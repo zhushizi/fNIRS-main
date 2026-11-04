@@ -64,11 +64,28 @@ def generate(name: str = DEFAULT) -> Path:
         f"# 这份标定是按**哪个采集通道**的探头标的。2026-10-29 决定四个通道\n"
         f"# 共用它，所以别的通道的 TOI 绝对值不可信（相对变化仍可看）。\n"
         f"CAL_CHANNEL = 1\n\n"
+        f"# 这份标定是按**哪一个物理探头/整机**标的。\n"
+        f"#\n"
+        f"# ⚠️ G(λ) 修的是两个探测器之间的增益失配 —— 那是**单台器件的装配\n"
+        f"#    属性**，不跨套件转移（同一条理由见 README_安卓接入 §5.2：\n"
+        f"#    「换通道 = 换一整套光学器件，G(λ) 不跨套件转移」）。\n"
+        f"#    换机器同理。把本常数随包发给第二台机器，G 就是错的，\n"
+        f"#    而且**不会报错**，只会悄悄给出偏掉的 TOI。\n"
+        f"#\n"
+        f"# None = 标定 JSON 里没有记录。此时无法回答「手机上这份 G 属于\n"
+        f"#        哪个探头」。要补：在标定 JSON 里加 \"unit\" 再重跑本脚本。\n"
+        f"CAL_UNIT = {lit(doc.get('unit'))}\n\n"
         f"CAVEATS = (\n{cav}\n)\n",
         encoding="utf-8")
     print(f"→ {out}")
     print(f"  版本 {doc.get('version')}　G(λ)={doc.get('gain_correction')}")
     print(f"  k={doc.get('k')} b={doc.get('b')}　JSON SHA-256 {sha[:16]}…")
+    unit = doc.get("unit")
+    if unit is None:
+        print("  ⚠️ 标定 JSON 没有 \"unit\"：这份 G(λ) 属于哪个物理探头**无法回查**。"
+              "\n     G 是单台器件的装配属性，发给第二台机器就是错的且不报错。")
+    else:
+        print(f"  探头/整机编号 {unit}")
     return out
 
 

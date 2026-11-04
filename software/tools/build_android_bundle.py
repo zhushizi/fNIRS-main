@@ -38,6 +38,11 @@ if hasattr(sys.stdout, "buffer"):
 
 SOFT = Path(__file__).resolve().parents[1]
 
+# 标定常数只用来往 BUNDLE.json 的 caveats 里写版本与探头编号，不参与打包。
+if str(SOFT) not in sys.path:
+    sys.path.insert(0, str(SOFT))
+from srs_cal import calibration_const as CAL            # noqa: E402
+
 # 交付清单。每一项都是实测追踪出来的 —— 封死界面库后把整条链跑一遍，
 # 看 sys.modules 里实际加载了本仓库的哪些文件（见自检 t22 / t23）。
 FILES = [
@@ -119,6 +124,14 @@ def build(out_dir: Path) -> Path:
             "每个数据包里的 calibrated=false 必须在安卓界面上显形。",
             "四个采集通道共用 1 号通道的标定（cal_channel=1）。"
             "channel != cal_channel 时该通道的绝对值不可信，只能看相对变化。",
+            # 同一条理由再往上一层：通道之间不能共用 G，机器之间也不能。
+            f"G(λ) 是**单台器件的装配属性**（两个探测器之间的增益失配），"
+            f"不跨探头、不跨整机转移。本包的 G 来自标定 "
+            f"{CAL.VERSION}，探头/整机编号 "
+            + (f"{CAL.CAL_UNIT}。" if CAL.CAL_UNIT is not None else
+               "**未记录** —— 无法回查这份 G 属于哪台机器。")
+            + "装到另一台机器上 G 就是错的，而且不会报错，只会悄悄偏。"
+              "量产前必须改为一机一标（一机一包，或由设备上报 G）。",
             "serial_data 建议带 t_host_ms（这批字节从串口读到的时刻）。"
             "不给则退回 Python 自己的时钟，含 JNI 排队延迟；"
             "插值扣暗按时间插，时间轴偏了读数就偏。",
