@@ -32,6 +32,7 @@ from mbll_decoder import hardware as mh  # noqa: E402
 from mbll_decoder.decoder import decode  # noqa: E402
 from srs_cal import archive  # noqa: E402
 from srs_cal.darksub import DarkSubtractor  # noqa: E402
+from srs_cal.robust import BurstAggregator  # noqa: E402
 
 
 def load(path: Path, rho: float, channel: int | None = None):
@@ -54,6 +55,8 @@ def load(path: Path, rho: float, channel: int | None = None):
     if channel is None:
         channel = next((int(f.channel) for f in frames), 1)
     frames = [f for f in frames if int(f.channel) == int(channel)]
+    bursts = BurstAggregator()
+    frames = [sample for f in frames for sample in bursts.feed(f)]
     for f in frames:
         if f.cycle_id < 0:
             continue

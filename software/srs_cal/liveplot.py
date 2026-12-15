@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """实时曲线 —— 两个探测器各 5 条波长，外加 SRS 真正用到的空间斜率。
 
-为什么是三格而不是两格：
+为什么单独画斜率：
   标定看的从来不是单个探测器的绝对读数，而是 log10(I3/I4)。两个探测器
   各画各的只能看出「亮不亮、稳不稳」；串扰、泄漏这类毛病要在比值上才现形。
   2026-10-09 实测的 810 泄漏就是现成例子 —— 810 在 3cm 一切正常，排在
-  770 和 850 中间；问题全在 4cm 偏高，只有第三格能一眼看出它的斜率掉到
+  770 和 850 中间；问题全在 4cm 偏高，只有斜率图能一眼看出它掉到
   其余三路下面 0.33~0.87。
 
 为什么要能扣暗电平：
   实测暗电平 3cm 是 **负的**（−43,981），4cm 是正的（+9,019），而且五个
   波长完全一致 —— 那是电子偏置不是光。不扣掉，log10(I3/I4) 会整体偏，
-  斜率算出来没有意义。勾上后会从主窗口最近一次 DARK 采集自动取值。
+  斜率算出来没有意义。新协议每档100帧聚合为一个点，灭灯档均值用于同轮扣暗。
 
 窗口自身不碰串口，只按序号从主窗口的环形缓冲 raw_buf 里增量取帧，
 和 rawview 一样 —— 开着它不影响采集。
@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -28,19 +29,18 @@ import pyqtgraph as pg
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from srs_cal import hardware as hw
-from srs_cal.protocol import DISTANCE_BY_CODE, WAVELENGTH_BY_CODE
+from srs_cal.protocol import DISTANCE_BY_CODE, WAVELENGTH_BY_CODE, WIRE_PAIRED
+from srs_cal.robust import BURST_DESCRIPTION, BurstAggregator
 
 WLS = [WAVELENGTH_BY_CODE[c] for c in sorted(WAVELENGTH_BY_CODE)]   # 670..950
 RHOS = [DISTANCE_BY_CODE[c] for c in sorted(DISTANCE_BY_CODE)]      # 3.0, 4.0
 WL_SRS = [float(w) for w in hw.WAVELENGTHS_NM]                      # 进反演的四路
 WL_REF = [float(w) for w in hw.WL_REFERENCE_ONLY_NM]                # 950，只存档
 
-# 每条曲线最多留多少点。单组合的点率 = 实测帧率 ÷ 10 个组合；
-# 按模拟器的 100 帧/s 算是 10 点/s，6000 点 ≈ 10 分钟。
-# ⚠️ 真机帧率未实测，实际覆盖时长按连接栏的实测值换算。
+# 每条曲线最多保留的点数。新版每个波长/距离每完整扫描仅出一个点。
 MAXPTS = 6000
 REFRESH_HZ = 10
-# 配对窗口：3cm 和 4cm 在同一个扫描周期里只差一帧（~10 ms）。超过 1 秒
+# 旧协议配对窗口：3cm 和 4cm 在同一个扫描周期里通常只差一帧。超过 1 秒
 # 还没等到配对的 4cm，说明中间丢过帧或设备没在扫全部波长，这个点就不要了。
 PAIR_MAX_S = 1.0
 DEFAULT_SPAN_S = 30
@@ -57,13 +57,10 @@ class LivePlotWindow(QtWidgets.QDialog):
         self.buf = buf
         self.paused = False
         self._seen = -1
-        self._dark = {3.0: 0.0, 4.0: 0.0}
-        self._slot_dark: dict[float, float] = {}
-        self._has_slot = False
-        self._n_bad_log = 0        # 扣暗后 ≤0、算不了斜率的点数
         self._build()
-        self._autofill_dark()
         self._rebuild()
+        if not self._paired:
+            self._autofill_dark()
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(int(1000 / REFRESH_HZ))
@@ -94,10 +91,10 @@ class LivePlotWindow(QtWidgets.QDialog):
         self.chk_log.toggled.connect(self._apply_log)
 
         self.chk_dark = QtWidgets.QCheckBox("扣暗电平")
+        self.chk_dark.setChecked(not self.parent().simulate)
         self.chk_dark.setToolTip(
-            "新固件每周期带一帧暗时隙，勾上即**逐周期就近扣**；\n"
-            "旁边两个数字只在没有暗时隙时（旧固件）作为静态值生效。\n"
-            "暗现在占原始读数 90%+，不扣的话斜率完全没有意义。")
+            f"新协议用同轮灭灯档扣暗。含灭灯档，{BURST_DESCRIPTION}。\n"
+            "旧协议缺少暗样本时使用旁边的手填值。")
         self.chk_dark.toggled.connect(self._rebuild)
         self.spn_d3 = QtWidgets.QDoubleSpinBox()
         self.spn_d4 = QtWidgets.QDoubleSpinBox()
@@ -109,14 +106,13 @@ class LivePlotWindow(QtWidgets.QDialog):
             s.valueChanged.connect(self._rebuild)
         self.btn_dark_auto = QtWidgets.QPushButton("重取暗")
         self.btn_dark_auto.setToolTip(
-            "优先用帧流里的暗时隙（每周期一帧 LED 全灭，波长码 0x00）；\n"
-            "没有暗时隙时（旧固件）才退回主窗口的手动暗采记录。")
+            "读取最近一次暗时隙的读数。旧协议也可读取主窗口的暗采记录。")
         self.btn_dark_auto.clicked.connect(lambda: self._autofill_dark(force=True))
 
         self.btn_clear = QtWidgets.QPushButton("清屏")
         self.btn_clear.clicked.connect(self._rebuild)
         self.btn_png = QtWidgets.QPushButton("导出 PNG")
-        self.btn_png.setToolTip("把当前三格存成图片 —— 给硬件看图比报数字管用")
+        self.btn_png.setToolTip("把当前四格曲线存成图片")
         self.btn_png.clicked.connect(self._export_png)
 
         for w in (self.btn_pause, self.spn_span, self.chk_log,
@@ -166,7 +162,7 @@ class LivePlotWindow(QtWidgets.QDialog):
                 pen = pg.mkPen(COLOR[w], width=1.6,
                                style=QtCore.Qt.DashLine if w in WL_REF
                                else QtCore.Qt.SolidLine)
-                c = p.plot(pen=pen)
+                c = p.plot(pen=pen, symbolBrush=COLOR[w], symbolPen=None, symbolSize=4)
                 c.setDownsampling(auto=True)
                 c.setClipToView(True)
                 self.curve[(w, rho)] = c
@@ -181,7 +177,8 @@ class LivePlotWindow(QtWidgets.QDialog):
         for rho in RHOS:
             c = pd.plot(pen=pg.mkPen(COLOR[0.0], width=1.6,
                                      style=QtCore.Qt.SolidLine if rho == 3.0
-                                     else QtCore.Qt.DashLine))
+                                     else QtCore.Qt.DashLine),
+                        symbolBrush=COLOR[0.0], symbolPen=None, symbolSize=4)
             c.setDownsampling(auto=True)
             c.setClipToView(True)
             self.dcurve[rho] = c
@@ -197,7 +194,7 @@ class LivePlotWindow(QtWidgets.QDialog):
             pen = pg.mkPen(COLOR[w], width=2.0,
                            style=QtCore.Qt.DashLine if w in WL_REF
                            else QtCore.Qt.SolidLine)
-            c = ps.plot(pen=pen)
+            c = ps.plot(pen=pen, symbolBrush=COLOR[w], symbolPen=None, symbolSize=4)
             c.setDownsampling(auto=True)
             c.setClipToView(True)
             self.scurve[w] = c
@@ -224,69 +221,48 @@ class LivePlotWindow(QtWidgets.QDialog):
         v.addWidget(self.table)
 
         hint = QtWidgets.QLabel(
-            "<b>怎么看</b>　上两格是两个探测器各自的 5 条波长，用来判「亮不亮、"
-            "稳不稳、有没有饱和或漂移」。<b>第三格才是标定用的量</b> —— 同一块"
-            "体模上，四条实线应当随波长平缓变化、互不交叉；某一路明显掉下去，"
-            "就是那一路有串扰/泄漏。第三格是暗时隙本身 —— 它的抖动决定扣暗"
-            "能扣多准，实测白噪声地板 474/588，明显更大就是链路在漂。"
-            "最后一列「偏离光谱趋势」= 该路斜率减去"
-            "<b>其余各路连成的直线</b>在该波长的取值，正常应在 ±0.05 以内；"
-            "基准线只用拟合得最好的三路，所以一路坏不会把其他三路也染红。<br>"
-            "表里的斜率是 log₁₀(均值I₃/均值I₄)，和标定算的是同一个数；第三格"
-            "画的是逐帧斜率，4cm 噪声大时曲线中心会比表里略高，属正常。")
+            "新协议每个完整的100帧档画一个点。第三格显示灭灯档均值，"
+            "第四格用同档的远近读数计算斜率。任一路扣暗后小于等于0时，斜率留空。"
+            "下表使用当前时间窗内的平均光强计算比值和斜率。"
+            "「偏离光谱趋势」显示各波长的斜率与拟合趋势的差值。")
         hint.setWordWrap(True)
         hint.setStyleSheet("background:#f6f6f4;padding:7px;border:1px solid #e3e2dd")
         v.addWidget(hint)
 
     # -- 数据 --------------------------------------------------------------
     def _autofill_dark(self, force: bool = False) -> None:
-        """取暗电平。优先用帧流里的**暗时隙**，没有才退回手动暗采。
-
-        2026-10-10 的固件在每个周期最前发一帧 LED 全灭的暗（波长码 0x00）。
-        它比任何静态值都准 —— 暗电平的漂移时间常数只有几个周期。
-        手动暗采的那一路保留，只为还能读旧固件的数据。
-        """
-        got = {}
-        for _seq, _t, f in self.buf:
-            if getattr(f, "is_dark", False):
-                got.setdefault(f.distance_cm, []).append(float(f.adc))
-        if got:
-            for rho in RHOS:
-                if got.get(rho):
-                    self._dark[rho] = float(np.mean(got[rho]))
-            self.spn_d3.setValue(self._dark[3.0])
-            self.spn_d4.setValue(self._dark[4.0])
-            self.chk_dark.setChecked(True)
-            self._has_slot = True
-            return
-        self._has_slot = False
-        takes = [t for t in getattr(self.parent(), "takes", [])
-                 if t.block == "DARK" and t.mean]
-        if not takes:
+        """读取当前通道的暗曲线。旧协议可退回手动暗采。"""
+        self._pull()
+        offsets = {rho: vals[-1] for rho in RHOS
+                   if (vals := self.series[(0.0, rho)][1])}
+        if not offsets and not self._paired:
+            takes = [t for t in self.parent().takes
+                     if t.block == "DARK" and t.mean
+                     and t.channel in (None, self._channel)]
+            if takes:
+                for rho in RHOS:
+                    vals = [v for (_w, r), v in takes[-1].mean.items() if r == rho]
+                    if vals:
+                        offsets[rho] = float(np.mean(vals))
+        if not offsets:
             if force:
                 QtWidgets.QMessageBox.information(
                     self, "没有暗电平",
-                    "帧流里没有暗时隙（旧固件？），主窗口也没有「暗电平」"
-                    "采集记录。\n先遮死探头点一次暗采，或在这里手填。")
+                    "当前通道还没有可用的暗时隙读数。")
             return
-        tk = takes[-1]
-        for rho in RHOS:
-            vals = [v for (w, r), v in tk.mean.items() if r == rho]
-            if vals:
-                self._dark[rho] = float(np.mean(vals))
-        self.spn_d3.setValue(self._dark[3.0])
-        self.spn_d4.setValue(self._dark[4.0])
-        self.chk_dark.setChecked(True)
+        with QtCore.QSignalBlocker(self.spn_d3), QtCore.QSignalBlocker(self.spn_d4), \
+                QtCore.QSignalBlocker(self.chk_dark):
+            self.spn_d3.setValue(offsets.get(3.0, self.spn_d3.value()))
+            self.spn_d4.setValue(offsets.get(4.0, self.spn_d4.value()))
+            self.chk_dark.setChecked(True)
+        self._rebuild()
 
     def _offset(self, rho: float) -> float:
-        """该用哪个暗值。
+        """旧协议使用已有的暗样本，或退回手填的静态值。"""
 
-        有暗时隙时用**逐周期**的值（_feed 里按周期更新 _slot_dark）；
-        没有则退回手填的静态值。
-        """
         if not self.chk_dark.isChecked():
             return 0.0
-        if self._has_slot and rho in self._slot_dark:
+        if rho in self._slot_dark:
             return self._slot_dark[rho]
         return self.spn_d3.value() if rho == 3.0 else self.spn_d4.value()
 
@@ -298,11 +274,19 @@ class LivePlotWindow(QtWidgets.QDialog):
         """
         self.series = {(w, r): (deque(maxlen=MAXPTS), deque(maxlen=MAXPTS))
                        for w in [0.0] + list(WLS) for r in RHOS}
+        self._channel = self.parent().channel()
+        self._burst = BurstAggregator()
+        self._paired = False
+        self._pair_id = None
+        self._pair = {}
+        self._dark_cycle = None
+        self._last_paired_wl = None   # 已聚合的档码，用于识别整档暗缺失
         self._slot_dark: dict[float, float] = {}
         self.slope = {w: (deque(maxlen=MAXPTS), deque(maxlen=MAXPTS))
                       for w in WLS}
         self._last3: dict[float, tuple[float, float]] = {}
         self._n_bad_log = 0
+        self._n_no_dark = 0
         self._seen = -1
         # 标题随扣暗开关走 —— 否则看一眼图不知道画的是原始还是扣暗后，
         # 而暗占读数 90%+，两者差一个量级。
@@ -318,6 +302,14 @@ class LivePlotWindow(QtWidgets.QDialog):
 
     def _feed(self, seq: int, t: float, f) -> None:
         self._seen = seq
+        if f.channel != self._channel:
+            return
+        if f.wire_format == WIRE_PAIRED:
+            self._paired = True
+            # 环形缓冲的 t 是图上相对于打开采集窗口的时间。
+            for sample in self._burst.feed(replace(f, t_host=t)):
+                self._feed_paired(sample)
+            return
         rho = f.distance_cm
         wl = f.wavelength_nm
         if getattr(f, "is_dark", False):
@@ -348,7 +340,55 @@ class LivePlotWindow(QtWidgets.QDialog):
         st.append(t)
         sv.append(float(np.log10(prev[1] / val)))
 
+    def _feed_paired(self, f) -> None:
+        wl = f.wavelength_nm
+        identity = (f.cycle_id, wl)
+        if identity != self._pair_id:
+            self._pair_id = identity
+            self._pair.clear()
+        self._pair[f.distance_cm] = f
+        if len(self._pair) < len(RHOS):
+            return
+        values = {rho: self._pair[rho].adc for rho in RHOS}
+        t = (self._pair[3.0].t_host + self._pair[4.0].t_host) / 2
+        self._pair.clear()
+
+        if f.is_dark:
+            self._dark_cycle = f.cycle_id
+            self._slot_dark = values.copy()
+        elif self.chk_dark.isChecked():
+            # 整档暗帧都丢失时，解析层没有看到暗档边界，周期号可能未变。
+            if self._last_paired_wl is not None and wl <= self._last_paired_wl:
+                self._dark_cycle = None
+            if self._dark_cycle != f.cycle_id:
+                self._n_no_dark += 1
+                values = dict.fromkeys(RHOS, float("nan"))
+            else:
+                values = {rho: values[rho] - self._slot_dark[rho] for rho in RHOS}
+        self._last_paired_wl = wl
+
+        for rho, val in values.items():
+            ts, vs = self.series[(wl, rho)]
+            ts.append(t)
+            vs.append(val)
+        if f.is_dark:
+            return
+
+        near, far = values[3.0], values[4.0]
+        slope = float("nan")
+        if near > 0 and far > 0:
+            slope = float(np.log10(near / far))
+        elif np.isfinite(near) and np.isfinite(far):
+            self._n_bad_log += 1
+        ts, vs = self.slope[wl]
+        ts.append(t)
+        vs.append(slope)
+
     def _pull(self) -> None:
+        if self.parent().channel() != self._channel or (
+                self.buf and self.buf[0][0] > self._seen + 1 and self._seen >= 0):
+            self._rebuild()
+            return
         for seq, t, f in list(self.buf):
             if seq > self._seen:
                 self._feed(seq, t, f)
@@ -367,18 +407,20 @@ class LivePlotWindow(QtWidgets.QDialog):
         if self.paused or not self.isVisible():
             self._stat()
             return
+        # 第一个档均值也要看得见，之后每一个标记对应一轮中的一个波长档。
+        symbol = "o" if self._paired else None
         for k, c in self.curve.items():
             ts, vs = self.series[k]
             c.setData(np.fromiter(ts, float, len(ts)),
-                      np.fromiter(vs, float, len(vs)))
+                      np.fromiter(vs, float, len(vs)), connect="finite", symbol=symbol)
         for rho, c in self.dcurve.items():
             ts, vs = self.series[(0.0, rho)]
             c.setData(np.fromiter(ts, float, len(ts)),
-                      np.fromiter(vs, float, len(vs)))
+                      np.fromiter(vs, float, len(vs)), symbol=symbol)
         for w, c in self.scurve.items():
             ts, vs = self.slope[w]
             c.setData(np.fromiter(ts, float, len(ts)),
-                      np.fromiter(vs, float, len(vs)))
+                      np.fromiter(vs, float, len(vs)), connect="finite", symbol=symbol)
         t_end = max((ts[-1] for ts, _ in self.series.values() if ts),
                     default=0.0)
         span = self.spn_span.value()
@@ -395,11 +437,10 @@ class LivePlotWindow(QtWidgets.QDialog):
         只有 9 千多个计数，相对噪声大，先取对数再平均会被系统性抬高。
         这里跟 run_calibration 保持一致（它读「汇总」表的 adc_mean），
         否则现场看到的数和最后算出来的 G 对不上。
-        第三格画的仍是逐帧斜率 —— 那一格要的是**形状**（漂移、跳变），
-        所以 4cm 噪声大时，曲线的视觉中心会比表里的数略高，这是正常的。
+        第四格画逐档斜率（旧协议为逐帧），表中则用窗口内的平均光强。
         """
         def win_mean(seq_t, seq_v):
-            a = [v for t, v in zip(seq_t, seq_v) if t >= t_from]
+            a = [v for t, v in zip(seq_t, seq_v) if t >= t_from and np.isfinite(v)]
             return float(np.mean(a)) if a else float("nan")
 
         i3 = {w: win_mean(*self.series[(w, 3.0)]) for w in WLS}
@@ -411,7 +452,7 @@ class LivePlotWindow(QtWidgets.QDialog):
         dev = _trend_dev({w: sl[w] for w in WL_SRS if np.isfinite(sl[w])})
 
         for r, w in enumerate(WLS):
-            ratio = i3[w] / i4[w] if i4[w] else float("nan")
+            ratio = i3[w] / i4[w] if i3[w] > 0 and i4[w] > 0 else float("nan")
             cells = [_fmt(i3[w], ",.0f"), _fmt(i4[w], ",.0f"), _fmt(ratio, ".2f"),
                      _fmt(sl[w], ".3f"),
                      _fmt(dev.get(w, float("nan")), "+.3f")]
@@ -430,11 +471,28 @@ class LivePlotWindow(QtWidgets.QDialog):
                 self.table.setItem(r, c, it)
 
     def _stat(self) -> None:
-        n = sum(len(ts) for ts, _ in self.series.values())
-        bad = (f"　<span style='color:#c33'>{self._n_bad_log:,} 点取不了对数</span>"
-               if self._n_bad_log else "")
+        for rho, spin in ((3.0, self.spn_d3), (4.0, self.spn_d4)):
+            spin.setReadOnly(self._paired)
+            if self._paired:
+                with QtCore.QSignalBlocker(spin):
+                    spin.setValue(self._slot_dark.get(rho, 0.0))
+        n = sum(len(ts) for (_wl, rho), (ts, _vs) in self.series.items()
+                if not self._paired or rho == 3.0)
+        unit = "个档均值" if self._paired else "点"
+        problems = []
+        if self._n_bad_log:
+            problems.append(f"{self._n_bad_log:,} 档斜率无效" if self._paired
+                            else f"{self._n_bad_log:,} 点取不了对数")
+        if self._n_no_dark:
+            problems.append(f"{self._n_no_dark:,} 档缺暗")
+        if self._burst.n_incomplete:
+            problems.append(f"{self._burst.n_incomplete // len(RHOS):,} 档帧数异常")
+        if self._burst.n_clipped:
+            problems.append(f"ADC削顶累计 {self._burst.n_clipped:,} 次"
+                            f"（取样段 {self._burst.n_clipped_after_skip:,} 次）")
+        bad = f"　<span style='color:#c33'>{'，'.join(problems)}</span>" if problems else ""
         self.lbl_stat.setText(
-            f"缓冲 {len(self.buf):,} 帧　已画 {n:,} 点{bad}")
+            f"通道 {self._channel}　{n:,} {unit}{bad}")
         self.lbl_stat.setTextFormat(QtCore.Qt.RichText)
 
     def _export_png(self) -> None:

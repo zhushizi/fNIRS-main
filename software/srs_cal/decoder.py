@@ -75,11 +75,12 @@ class Point:
     t: float                      # 数据时刻（秒，相对本次会话第一个样本）
     n_cycles: int                 # 本点平均了几个扫描周期
 
-    rso2: float                   # = TOI，**百分数**（用户 2026-10-30 确认）
-    hbo: float                    # SRS 绝对浓度 µM
-    hbr: float                    # µM
-    thb: float                    # µM，= hbo + hbr
-    thi: float                    # k·tHb 指数 µM，不依赖基线
+    # 无物理解时保留时间和告警，绝对量返回 None，JSON 序列化为 null。
+    rso2: float | None            # TOI 百分数
+    hbo: float | None             # SRS 绝对浓度 µM
+    hbr: float | None             # µM
+    thb: float | None             # µM，= hbo + hbr
+    thi: float | None             # k·tHb 指数 µM，不依赖基线
     mua: tuple                    # 各波长 μa (cm⁻¹)，调试用
 
     # 相对基线的派生量。没有基线时全为 None。
@@ -112,11 +113,12 @@ class Decoder:
         for pt in d.feed_bytes(chunk):      # chunk = 串口原始字节
             ...                             # pt 是一次反演的结果
 
-    通道**从回传推断**（数据帧 byte10），不按下发推断 —— 下发了不等于
+    通道**从回传解析**（新版 byte4 // 6 + 1），不按下发推断 —— 下发了不等于
     设备开了（2026-10-28 实测：下发通道 2，292 帧回来全是 01）。
     """
 
-    def __init__(self, *, need: int = 20, geom=None, clock=None) -> None:
+    def __init__(self, *, need: int = 20, geom=None, clock=None,
+                 wire_format: str = "paired") -> None:
         wl = np.asarray(CAL.WAVELENGTHS_NM, dtype=float)
         self._wl = wl
         self._rho = np.asarray(CAL.RHO_CM, dtype=float)
@@ -128,7 +130,8 @@ class Decoder:
         self._need = int(need)
         self._lock = threading.RLock()
         self._tb = TimeBase()
-        self._stream = FrameStream() if clock is None else FrameStream(clock)
+        self._stream = (FrameStream(wire_format=wire_format) if clock is None
+                        else FrameStream(clock, wire_format=wire_format))
         self._pipes: dict[int, ChannelPipeline] = {}
         self._pending: list[Point] = []       # 超出单次上限的点，下次继续吐
         self._n_frames = 0
@@ -160,7 +163,7 @@ class Decoder:
             return self._take()
 
     def _feed_frame(self, f) -> None:
-        self._n_frames += 1
+        self._n_frames += int(f.raw_primary)
         ch = int(f.channel)
         if ch < CHANNEL_MIN or ch > CHANNEL_MAX:
             self._n_out_of_range += 1      # 协议范围外：帧本身有问题
@@ -197,12 +200,13 @@ class Decoder:
             x = float(x)
             return x if np.isfinite(x) else None
 
-        thb = f(res.thb_uM)
+        toi = f(res.toi)
+        thb = f(res.thb_uM) if toi is not None else None
         pt = Point(
             channel=ch, t=float(p.tb.now()), n_cycles=int(p.last_n),
-            rso2=f(res.toi),
-            hbo=f(res.c_hbo * 1e6) if np.isfinite(res.c_hbo) else None,
-            hbr=f(res.c_hbr * 1e6) if np.isfinite(res.c_hbr) else None,
+            rso2=toi,
+            hbo=f(res.c_hbo * 1e6) if toi is not None else None,
+            hbr=f(res.c_hbr * 1e6) if toi is not None else None,
             thb=thb, thi=thb,
             mua=tuple(f(x) for x in np.asarray(res.mua).ravel()),
             baseline_ready=bl is not None,
@@ -293,7 +297,9 @@ class Decoder:
                 "cycles_by_channel": {c: st.cycles_of(c)
                                       for c in sorted(self._pipes)},
                 "n_active": st.n_active,
-                "frames_per_cycle": frames_per_cycle(st.n_active),
+                "frames_per_cycle": frames_per_cycle(st.n_active, st.wire_format),
+                "wire_format": st.wire_format,
+                "incomplete_detector_slots": sum(p._burst.n_incomplete for p in self._pipes.values()),
                 "pending_points": len(self._pending),
                 "avg_cycles": self._need,
                 # 标定状态：交付时最容易被忽略、后果最重的两条

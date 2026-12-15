@@ -2,7 +2,8 @@
 """在线解码器 —— 连上设备，实时出 SRS 的 TOI 与派生相对量。
 
     python -m srs_cal.online --cal 标定_v1.json      # 用标定文件
-    python -m srs_cal.online                          # 无标定，只看相对变化
+    python -m srs_cal.online                          # 默认加载三波长试标定
+    python -m srs_cal.online --cal none               # 无标定，只看相对变化
     python -m srs_cal.online --simulate               # 无硬件排练
 
 和采集程序的分工
@@ -27,9 +28,7 @@ MBLL 已不在这里跑（2026-10-26）：带通 0.01~0.05 Hz 看不见持续数
 模块与命令行 `python -m mbll_decoder.run <归档>` 保留，归档里的原始帧随时可离线重算。
 
 ⚠️ 当前标定的状态
-    810 nm 停用（4cm 读数有 54~87% 不是穿过体模的光，见 hardware.py）。
-    反演走 670/770/810/850 四路。810 曾因暗电平未扣准被误判为光路泄漏，
-    固件加暗时隙后实测偏离回到 ±0.03，已恢复（见 hardware.py）。
+    默认使用 A2、A3、A4、B2、B3 五块体模拟合的 770/810/850 nm 试标定。
 
     **k/b 未标定。** 体模矩阵只能修两个探测器之间的增益失配（G），
     修不了 TOI 的绝对标度 —— 体模不含血红蛋白，测不出 SO₂ 的真值。
@@ -52,15 +51,9 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 _HERE = Path(__file__).resolve().parent
 CAL_DIR = _HERE / "标定参数"      # 标定 json 都放这里，由 run_srs_v1 --emit-cal 产出
-# 不带 --cal 时加载哪一个。**刻意写成具名常量，不是「取目录里最新的」**：
-# 那样会把一次顺手的 --emit-cal 产物静默变成在用标定（2026-10-12 已因
-# 默认落点踩过两次）。换版本就改这一行，在 git 里看得见。
-# 2026-10-16：v3 → v5。**标定不跨光学套件转移**，探头换了就必须换标定：
-#   旧探头的 v3 配新探头，真值 70 的介质读 37.2（误差 −32.8 %O₂），
-#   比完全不标定（48.2）还差 11 个点。ΔG 达 −0.218/−0.222（贴合噪声的 7.3 倍）。
-# v5 = 探头优化版数据 + 停用 850（见 hardware.py），TOI 离散 ±1.59 %O₂。
-# ⚠️ v5 仅 6 块 × 1 次，是**临时版**；补满 12 块 × 3 次后重出并改这一行。
-DEFAULT_CAL = "标定_v5_探头优化_双波长.json"
+# 固定默认标定，避免新的 --emit-cal 产物自动成为在线配置。
+DEFAULT_CAL = "标定_20261211_五块三波长_排除C2试标定.json"
+DEFAULT_WAVELENGTHS_NM = np.array([770.0, 810.0, 850.0])
 sys.path.insert(0, str(_HERE.parent))
 
 from srs_cal import calibration_const as CAL             # noqa: E402
@@ -69,12 +62,12 @@ from srs_cal.acquire import (BAUDRATES, BRIGHTNESS_SETTLE_MS,    # noqa: E402
                              DEFAULT_GEAR, DEFAULT_PORT,
                              SerialWorker, SimWorker)
 from srs_cal.archive import RawArchive                   # noqa: E402
-from srs_cal.robust import aggregate                     # noqa: E402
+from srs_cal.robust import BURST_DESCRIPTION, BURST_METHOD, CYCLE_METHOD  # noqa: E402
 from fnirs_pipeline.srs import (AUC_REL_DROP, BASELINE_N,  # noqa: E402
                                 SETTLE_MAX_REL, SETTLE_MAX_TOI_PTS,
                                 SETTLE_WIN_S, BaselineManager)
 from srs_cal.chpipe import ChannelPipeline, TimeBase     # noqa: E402
-from srs_cal.quality import summarize                    # noqa: E402
+from srs_cal.quality import summarize, SEV_FAIL          # noqa: E402
 from srs_cal.protocol import (BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX,  # noqa: E402
                               BRIGHTNESS_MIN, CHANNEL_MAX, CHANNEL_MIN,
                               CMD_START, CMD_START_CH2, CMD_STOP_CH1,
@@ -84,7 +77,6 @@ from srs_cal.protocol import (BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX,  # noqa: E402
 # DEFAULT_PORT / DEFAULT_GEAR 定义在 acquire.py，这里只 import（见上方 import 行）。
 # 两个程序共用一份，避免各改各的、悄悄跑偏。命令行 --port / --gear 可临时覆盖。
 
-WL = hw.WAVELENGTHS_ACTIVE_NM                 # 当前 670 / 770（810、850 已停用）
 RHO = hw.RHO_CM
 # 与 liveplot.py 同一套配色。键要覆盖**全部**器件波长，不能只列当前
 # 在用的几路 —— WAVELENGTHS_ACTIVE_NM 变过（810 停用又恢复），
@@ -133,8 +125,10 @@ def _mmss(seconds: float) -> str:
 class Calibration:
     """标定文件。没有文件时退化为「未标定」，但绝不假装已标定。"""
 
-    def __init__(self, doc: dict | None = None) -> None:
+    def __init__(self, doc: dict | None = None, *,
+                 wavelengths_nm: np.ndarray = hw.WAVELENGTHS_ACTIVE_NM) -> None:
         self.doc = doc or {}
+        self.wavelengths_nm = np.asarray(wavelengths_nm, dtype=float)
         self.wl_error = ""           # 波长集不匹配时的说明，空串表示通过
         self.gain = (np.asarray(doc["gain_correction"], float)
                      if doc and "gain_correction" in doc else None)
@@ -149,32 +143,25 @@ class Calibration:
         self.k = float(doc.get("k", 1.0)) if doc else 1.0
         self.b = float(doc.get("b", 0.0)) if doc else 0.0
 
-    @staticmethod
-    def _check_wavelengths(doc: dict) -> str:
-        """标定文件的波长集必须与 `hw.WAVELENGTHS_ACTIVE_NM` **逐项相同**。
-
-        ⚠️ 这条校验防的不是「长度不同」—— 那会被 numpy 广播挡下来，是响的。
-           防的是**长度相同而波长不同**：那种情况减法照常成功，
-           G(λ₁) 被套到 λ₂ 通道上，屏幕照常出数，**无任何提示**。
-           例：将来 850 修好而 770 出问题，硬件变成 [670, 850]，
-           此时加载 v5 的 [670, 770] —— 长度都是 2，静默算错。
-           标定参数目录现已有 4/3/2 三种长度混放，该场景迟早撞上。
-        """
+    def _check_wavelengths(self, doc: dict) -> str:
+        """逐项验证波长，确保每个增益用到对应的反演波长。"""
         cal_wl = doc.get("wavelengths_nm")
         if cal_wl is None:
             return "标定文件缺 wavelengths_nm 字段，无法确认波长集"
         cal = [float(x) for x in cal_wl]
-        cur = [float(x) for x in WL]
+        cur = self.wavelengths_nm.tolist()
         if len(cal) != len(cur):
             return (f"波长数不符：标定 {len(cal)} 路 {cal}，"
-                    f"硬件在用 {len(cur)} 路 {cur}")
-        bad = [(a, b) for a, b in zip(cal, cur) if abs(a - b) > 1e-6]
+                    f"在线反演使用 {len(cur)} 路 {cur}")
+        bad = [(a, b) for a, b in zip(cal, cur)
+               if not np.isclose(a, b, atol=1e-6, rtol=0)]
         if bad:
-            return (f"波长集不符：标定 {cal}，硬件在用 {cur}"
+            return (f"波长集不符：标定 {cal}，在线反演使用 {cur}"
                     f"　（差异处 {bad}）")
-        g = doc.get("gain_correction") or []
-        if len(g) != len(cur):
-            return f"gain_correction 长度 {len(g)} 与波长数 {len(cur)} 不符"
+        if self.gain.shape != (len(cur),):
+            return f"gain_correction 形状 {self.gain.shape} 与波长数 {len(cur)} 不符"
+        if not np.isfinite(self.gain).all():
+            return "gain_correction 含非有限值"
         return ""
 
     @property
@@ -191,7 +178,7 @@ class Calibration:
             # 波长集不符是**配置错误**，不是「忘了给标定」，措辞要分开。
             return (f"❌ 标定已拒绝加载：{self.wl_error}　"
                     f"→ 现按未标定运行（G=0），读数只能看相对变化。"
-                    f"请换匹配的标定文件，或改 hardware.WAVELENGTHS_ACTIVE_NM。",
+                    "请换成与在线反演波长匹配的标定文件。",
                     False)
         if not self.calibrated:
             return ("⚠ 未加载标定：G(λ)=0、暗电平=0。读数只能看**相对变化**，"
@@ -200,7 +187,7 @@ class Calibration:
         sd = self.doc.get("expected_toi_sd_pct")
         head = f"标定 {self.doc.get('version','?')}（{self.doc.get('created','?')}）"
         if sd:
-            head += f"　预期重复性 ±{sd:.1f} %O₂"
+            head += f"　体模换块推算 TOI 波动 ±{sd:.1f} %O₂"
         if not self.kb_set:
             head += "　⚠ k/b 未标定 → **不是绝对血氧值**，只看趋势"
         return (head + ("　｜ " + "；".join(c[:2]) if c else ""), self.kb_set)
@@ -208,12 +195,18 @@ class Calibration:
     @staticmethod
     def load(path: Path) -> "Calibration":
         doc = json.loads(path.read_text(encoding="utf-8"))
-        got = [float(x) for x in doc.get("wavelengths_nm", [])]
-        if got and (len(got) != WL.size or not np.allclose(got, WL)):
+        got = np.asarray(doc.get("wavelengths_nm", []), dtype=float)
+        wavelengths_nm = hw.WAVELENGTHS_ACTIVE_NM
+        if path.name == DEFAULT_CAL or np.array_equal(got, DEFAULT_WAVELENGTHS_NM):
+            wavelengths_nm = DEFAULT_WAVELENGTHS_NM
+        elif np.array_equal(got, hw.WAVELENGTHS_NM):
+            wavelengths_nm = hw.WAVELENGTHS_NM
+        cal = Calibration(doc, wavelengths_nm=wavelengths_nm)
+        if not cal.calibrated:
             raise ValueError(
-                f"标定文件的波长 {got} 与当前反演波长 {list(WL)} 不一致。\n"
-                "混用会让 G(λ) 对错波长 —— 拒绝加载。")
-        return Calibration(doc)
+                f"标定文件 {path.name}：{cal.wl_error or '缺少 gain_correction'}。"
+                "拒绝加载。")
+        return cal
 
 
 class OnlineWindow(QtWidgets.QWidget):
@@ -227,7 +220,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.archive_dir = archive_dir
         self.worker: QtCore.QThread | None = None
         self.archive: RawArchive | None = None
-        # 显式传 WL —— 跟着 WAVELENGTHS_ACTIVE_NM 走，别依赖 geometry() 的默认。
+        # 使用当前标定对应的反演波长。
         # ⚠️ **不传 dark_level**：暗电平已经在 _on_frames 里用每个周期的
         #    暗时隙逐帧扣过了。再把标定文件里的静态暗传进来会扣两次。
         #    标定文件里的 dark_level 只对旧固件（无暗槽）有意义。
@@ -237,7 +230,8 @@ class OnlineWindow(QtWidgets.QWidget):
         #    所以非 1 号通道的 TOI **绝对值不可信**，只能看相对变化。
         #    这一条在 `_refresh_chan_label` 里对操作者显形。
         self._geom_shared = hw.geometry(gain_correction=cal.gain,
-                                        k=cal.k, b=cal.b, wavelengths_nm=WL)
+                                        k=cal.k, b=cal.b,
+                                        wavelengths_nm=cal.wavelengths_nm)
         # 各通道共享的时间原点 —— 多通道的曲线要能叠在一张图上比左右差异。
         self.tb = TimeBase()
         # 通道号 → 该通道的测量流水线。**以回传为准**：见到哪个通道的帧
@@ -281,7 +275,7 @@ class OnlineWindow(QtWidgets.QWidget):
     #   ① 纯搬运才好验等价（自检 t21 要逐点逐位比对改造前的输出）；
     #   ② 把通道维散成 60 个下标，漏一处就是"ch2 的数据写进 ch1 的历史"，
     #      而这种错在界面上看不出来。集中在一处反而能查。
-    _FWD = ("win", "_keys", "_need", "_fresh", "_since", "_starved",
+    _FWD = ("win", "_keys", "_need", "_starved", "last_window",
             "cycle_dark", "dark_win", "_darksub", "_no_dark",
             "geom", "quality", "last_qflags", "_derived_err",
             "bl", "d_hist", "td_hist", "ta_hist", "auc_hist", "last_derived",
@@ -298,7 +292,8 @@ class OnlineWindow(QtWidgets.QWidget):
         p = self.pipes.get(int(ch))
         if p is None:
             p = self.pipes[int(ch)] = ChannelPipeline(
-                ch, self._geom_shared, wl=WL, rho=RHO, need=self._need_ui,
+                ch, self._geom_shared, wl=self.cal.wavelengths_nm,
+                rho=RHO, need=self._need_ui,
                 kb_calibrated=self.cal.kb_set, timebase=self.tb,
                 maxpts=MAXPTS)
         return p
@@ -337,16 +332,11 @@ class OnlineWindow(QtWidgets.QWidget):
         self.spn_avg.setRange(1, 300); self.spn_avg.setValue(DEFAULT_AVG)
         self.spn_avg.setSuffix(" 周期/点")
         self.spn_avg.setToolTip("\n".join((
-            "每点合并多少个扫描周期。滑动窗口 —— 加大它不降低出点率，",
-            "代价只是滞后（约 N/2 个周期）。",
-            "",
-            "10 分钟体模静置实测（真值恒定，离散全是仪器的）：",
-            "   N=10　窗口 15.2s　滞后  7.6s　TOI std 3.06",
-            "   N=20　窗口 30.4s　滞后 15.2s　TOI std 1.59  ← 默认",
-            "   N=40　窗口 60.9s　滞后 30.4s　TOI std 1.21",
-            "   N=80　窗口121.8s　滞后 60.9s　TOI std 0.84",
-            "",
-            "实测扫描速率 0.657 周期/秒，一个周期约 1.5 秒。")))
+            "每收到一轮完整扫描，更新最近 N 个周期的滑动窗口。",
+            "反演波长或相邻灭灯档在取样段削顶时剔除整轮。",
+            "各反演波长、远近两端只共同平均同一批有效周期。",
+            "窗口少于 4 个周期时停用 MAD，仍检查非正值和非有限值。",
+            "新协议单通道每轮约 2.4 秒，20 周期约 48 秒，另需等待下一次灭灯。")))
         # 设备上电即连续发数据、不响应启停，但**接受光源档位指令**
         # （厂家 2026-10-10）。所以没有开始/停止按钮，只有档位。
         self.spn_bright = QtWidgets.QSpinBox()
@@ -410,7 +400,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.lbl_chan_live = QtWidgets.QLabel("")
         self.lbl_chan_live.setToolTip(
             "各通道的**回传**状态：● 在发帧　○ 静默。\n"
-            "以数据帧的 byte10 为准，不看我们下发过什么。")
+            "以解析出的回传通道为准，不看我们下发过什么。")
         self.lbl_avg = QtWidgets.QLabel()
         self.btn_reset = QtWidgets.QPushButton("清屏")
         self.btn_reset.setToolTip(
@@ -456,6 +446,11 @@ class OnlineWindow(QtWidgets.QWidget):
 
         # 标定状态横幅 —— 常驻，不可关闭
         text, ok = self.cal.banner()
+        if not self.simulate:
+            text += "　｜ " + BURST_DESCRIPTION
+            if self.cal.calibrated and self.cal.doc.get("burst_method") != BURST_METHOD:
+                text += "。标定文件未确认使用同一处理方法，TOI 可能偏移，建议重新标定。"
+                ok = False
         # L2.5 的**常驻配置项**并入同一条横幅：它们每次测量都成立，
         # 若混进逐次异常行会把真异常淹没（告警疲劳）。这里只呈现一次。
         cfg = [f.text for f in self.quality.config_flags()
@@ -490,9 +485,10 @@ class OnlineWindow(QtWidgets.QWidget):
         mid.addWidget(box, 1)
         mid.addWidget(self._build_cells(), 2)
 
-        self.tbl = QtWidgets.QTableWidget(len(WL), 4)
+        wavelengths_nm = self.cal.wavelengths_nm
+        self.tbl = QtWidgets.QTableWidget(len(wavelengths_nm), 4)
         self.tbl.setHorizontalHeaderLabels(["I(3cm)", "I(4cm)", "斜率", "μa"])
-        self.tbl.setVerticalHeaderLabels([f"{w:.0f} nm" for w in WL])
+        self.tbl.setVerticalHeaderLabels([f"{w:.0f} nm" for w in wavelengths_nm])
         self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.tbl.horizontalHeader().setSectionResizeMode(
             QtWidgets.QHeaderView.Stretch)
@@ -605,7 +601,8 @@ class OnlineWindow(QtWidgets.QWidget):
         self.p_mua.setLabel("bottom", "时间 (s)")
         self.p_mua.addLegend(offset=(-10, 8), labelTextSize="8pt")
         self.c_mua = {w: self.p_mua.plot(pen=pg.mkPen(COLOR[w], width=1.6),
-                                         name=f"{w:.0f}") for w in WL}
+                                         name=f"{w:.0f}")
+                      for w in self.cal.wavelengths_nm}
         for c in self.c_mua.values():
             c.setClipToView(True)
         self.p_mua.setXLink(self.p_toi)
@@ -791,7 +788,8 @@ class OnlineWindow(QtWidgets.QWidget):
         """
         if self._fps <= 0:
             return 0.0
-        return self._fps / frames_per_cycle(self._n_active())
+        version = getattr(getattr(self.worker, "stream", None), "wire_format", "legacy")
+        return self._fps / frames_per_cycle(self._n_active(), version)
 
     # -- 串口 --------------------------------------------------------------
     def _refresh_ports(self) -> None:
@@ -1047,6 +1045,9 @@ class OnlineWindow(QtWidgets.QWidget):
                 "directory": self.archive_dir}
             self.archive = RawArchive(**kw, meta={
                 "source": "online.py",
+                "cycle_method": CYCLE_METHOD,
+                "avg_cycles_at_start": self.spn_avg.value(),
+                "burst_method": None if self.simulate else BURST_METHOD,
                 "simulate": bool(self.simulate),
                 "port": "SIM" if self.simulate else self.cmb_port.currentData(),
                 "baud": None if self.simulate else self.cmb_baud.currentText(),
@@ -1060,7 +1061,7 @@ class OnlineWindow(QtWidgets.QWidget):
                 # 下发了不等于设备开了，而且通道是累加的（开 2 号时 1 号还在）。
                 "channel_sent": getattr(self, "_chan_sent", None),
                 "cal": self.cal.doc.get("version", "none"),
-                "wavelengths_active_nm": [float(w) for w in WL],
+                "wavelengths_active_nm": self.cal.wavelengths_nm.tolist(),
                 "rho_cm": [float(r) for r in RHO],
             })
         except Exception as e:                               # noqa: BLE001
@@ -1183,9 +1184,8 @@ class OnlineWindow(QtWidgets.QWidget):
           每周期一个 —— 快 N 倍。代价只是相邻点有重叠、彼此相关，这对
           实时显示无所谓（本来就是移动平均）。
 
-        为什么按组合各自排队、不按「扫描周期」切：丢一帧会让按周期切的
-        逻辑错位，把相邻周期的读数混进同一次反演。按组合排队时，丢帧
-        只让那一路暂时落后，其余等它跟上，对齐关系不会乱。
+        按扫描编号对齐反演用的全部组合，缺档则丢弃该轮；未参与反演的
+        波长不参与跨周期筛选。原始归档保留全部数据。
         """
         # ⚠️ 先归档再处理：存的必须是**未经任何加工**的原始帧。
         #    归档失败只计数，绝不中断测量（RawArchive.write 内部吞异常）。
@@ -1198,7 +1198,7 @@ class OnlineWindow(QtWidgets.QWidget):
         link = getattr(self.worker, "stream", None)
         want = self.channel()
         for f in frames:
-            self._frames += 1
+            self._frames += int(f.raw_primary)
             # ⚠️ **通道以回传为准**：只认数据帧自己标的 byte10，不认我们
             #    下发了什么 —— 下发了不等于设备开了。
             #
@@ -1220,9 +1220,6 @@ class OnlineWindow(QtWidgets.QWidget):
             pipe = self._pipe_for(f.channel)
             pipe._link = link
             pipe.feed(f, need)
-
-        for p in self.pipes.values():
-            p.check_starved(need)
 
     def _resize(self, need: int) -> None:
         """平均窗口长度变了 —— 各通道都重建队列，保留已有样本的尾部。"""
@@ -1329,14 +1326,17 @@ class OnlineWindow(QtWidgets.QWidget):
         res, I = self.last_res, self.last_I
         if np.isfinite(res.toi):
             self.lbl_toi.setText(f"{res.toi:.1f}")
-            self.lbl_toi.setStyleSheet("color:#1a7f5a")
+            failed = bool(self._starved) or any(f.severity == SEV_FAIL for f in self.last_qflags)
+            self.lbl_toi.setStyleSheet("color:#c33" if failed else "color:#1a7f5a")
         else:
             self.lbl_toi.setText("—")
             self.lbl_toi.setStyleSheet("color:#c33")
         # 各量填进带标签的格子（见 _build_cells），**不再拼成一长行** ——
         # 原先七项挤一行，用户两次找不到 THI。这里只留状态与告警。
         self._fill_cells()
-        sub = f"{self.last_n} 周期平均"
+        sub = f"共同有效 {self.last_n}/{self.last_window} 周期"
+        if not np.isfinite(res.toi):
+            sub = "TOI 无效　｜ " + sub
         if not self.cal.kb_set:
             sub += "　｜ k/b 未标定 → 看趋势，不是绝对值"
         if self.bl.baseline is None:
@@ -1345,7 +1345,7 @@ class OnlineWindow(QtWidgets.QWidget):
         if self._derived_err:
             sub += "　｜ ⚠ 派生量出错：" + self._derived_err
         if self._starved:
-            sub += "　｜ ⚠ 长期收不到 " + "、".join(self._starved)
+            sub += "　｜ ⚠ 上一轮不完整，保留上次结果。请检查 " + "、".join(self._starved)
         # ⚠️ 用 summarize 而不是直接拼 res.flags：
         #    它会滤掉常驻配置项与 SEV_INFO，避免告警疲劳把真异常淹没。
         qs = summarize(self.last_qflags)
@@ -1355,12 +1355,12 @@ class OnlineWindow(QtWidgets.QWidget):
         self.lbl_sub.setStyleSheet("color:#c33" if (qs or self._starved)
                                    else "color:#666")
 
-        for j, w in enumerate(WL):
+        for j in range(len(self.cal.wavelengths_nm)):
             for c, txt in enumerate((f"{I[j,0]:,.0f}", f"{I[j,1]:,.0f}",
                                      f"{res.slope[j]:.4f}",
                                      f"{res.mua[j]:.5f}"
                                      if np.isfinite(res.mua[j]) else "—")):
-                it = QtWidgets.QTableWidgetItem(txt)
+                it = QtWidgets.QTableWidgetItem(txt if self.last_n else "—")
                 it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
                 self.tbl.setItem(j, c, it)
 
@@ -1429,7 +1429,7 @@ class OnlineWindow(QtWidgets.QWidget):
     def _fill_cells(self) -> None:
         """把各量填进格子。没有基线时相对量那几格显示「—」。"""
         d, auc = self.last_derived, self.bl.auc
-        thi_abs = self.last_res.thb_uM
+        thi_abs = self.last_res.thb_uM if np.isfinite(self.last_res.toi) else np.nan
         txt = {"thi_abs": f"{thi_abs:.1f}" if np.isfinite(thi_abs) else "—"}
         if d is not None:
             txt.update({
@@ -1445,7 +1445,7 @@ class OnlineWindow(QtWidgets.QWidget):
     def _refresh_wait(self) -> None:
         """第一个窗口还没攒满 —— 在 TOI 图里画进度。
 
-        TOI 要攒满 N 个周期才出第一个点（N=20 时约 30 s）。**不出半成品**：
+        TOI 要攒满 N 个完整周期才出第一个点。**不出半成品**：
         实测 n=1 的 TOI 与 n=20 差到 23 点（103952 读 42、真值 74），
         非线性（μa ∝ μeff²）使单周期噪声有偏，不是散开。嫌慢就把「平均」调小。
         """
@@ -1488,6 +1488,8 @@ class OnlineWindow(QtWidgets.QWidget):
             return
         cps = self._cycles_per_s()
         eta = f"，还差 {(need - n) / cps:.0f} s" if cps > 0 else ""
+        if self._starved:
+            eta += "，上一轮不完整，检查 " + "、".join(self._starved)
         self.txt_toi.setHtml(
             "<div style='text-align:center;font-size:11pt'>"
             f"<b>攒第一个平均窗　{n} / {need} 周期{eta}</b><br>"
@@ -1624,7 +1626,7 @@ def main(argv=None) -> int:
                     help="不自动连口、不自动下发档位")
     a = ap.parse_args(argv)
 
-    cal = Calibration()
+    cal = Calibration(wavelengths_nm=DEFAULT_WAVELENGTHS_NM)
     if a.cal and a.cal.lower() == "none":
         a.cal = None
     if a.cal and not (CAL_DIR / a.cal).exists() and not Path(a.cal).exists() \

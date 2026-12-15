@@ -29,12 +29,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
+from srs_cal.quality import ADC_FULL_SCALE
+
 MAD_K = 5.0          # 离群判据：|x − 中位| > MAD_K × MAD
 MIN_N = 4            # 少于这么多样本时 MAD 不可靠，退回均值
+
+# 250 Hz 下 5 帧覆盖一个 50 Hz 周期。前 20 帧是试用的切换保护区。
+BURST_SKIP = 20
+BURST_GROUP = 5
+BURST_METHOD = f"skip{BURST_SKIP}-group{BURST_GROUP}-mad{MAD_K:g}"
+CYCLE_METHOD = f"joint-mad{MAD_K:g}-positive-no-clip-v2"
+BURST_DESCRIPTION = f"每档跳过前{BURST_SKIP}帧，每{BURST_GROUP}帧取均值，按MAD剔除异常组后平均"
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,38 @@ class Aggregate:
         return 100.0 * self.std / abs(self.value) if self.value else float("nan")
 
 
+def _mad_mask(v: np.ndarray, k: float) -> np.ndarray:
+    """沿第一维独立筛查每路有限样本，保留原位置供各路求交集。"""
+    if len(v) < MIN_N:
+        return np.ones(v.shape, dtype=bool)
+    delta = np.abs(v - np.median(v, axis=0))
+    # 过半读数完全相同时 MAD 为零，给尺度设 1 个 ADC 计数的下限。
+    return delta <= k * np.maximum(np.median(delta, axis=0), 1.0)
+
+
+def aggregate_cycles(values, k: float = MAD_K) -> tuple[np.ndarray, np.ndarray, int]:
+    """输入形状 (周期, 波长, 距离)，各路已按同一轮扫描对齐并扣暗。
+
+    返回净光强均值、共同保留的周期掩码、单路异常读数总数。末项供原质量
+    阈值使用，不能把一个异常引起的整轮剔除重复算成多路尖峰。
+    """
+    x = np.asarray(values, dtype=float)
+    if x.ndim != 3 or not all(x.shape):
+        raise ValueError("需要非空的 周期 × 波长 × 距离 数据")
+    good = np.isfinite(x)
+    if good.all():
+        good = _mad_mask(x, k)
+    else:
+        # 非有限值只影响该路尺度的估计，不能挤掉时间轴上的一个位置。
+        for j, r in np.ndindex(x.shape[1:]):
+            ok = good[:, j, r].copy()
+            good[ok, j, r] = _mad_mask(x[ok, j, r], k)
+    good &= x > 0  # SRS 取对数，短窗口即使不做 MAD 也不能用非正净光强。
+    keep = good.all(axis=(1, 2))
+    mean = x[keep].mean(axis=0) if keep.any() else np.full(x.shape[1:], np.nan)
+    return mean, keep, int(good.size - good.sum())
+
+
 def aggregate(values, k: float = MAD_K) -> Aggregate:
     """MAD 剔除离群后取均值。
 
@@ -73,21 +114,70 @@ def aggregate(values, k: float = MAD_K) -> Aggregate:
         return Aggregate(float(v.mean()),
                          float(v.std(ddof=1)) if n > 1 else 0.0, n, 0)
 
-    med = float(np.median(v))
-    mad = float(np.median(np.abs(v - med)))
-    # ⚠️ MAD 可能为 0（过半样本完全相同：饱和削顶、或信号远小于量化步长）。
-    #    早先版本在此直接返回中位数并报告「剔除 0」—— 值是对的，但**报告不诚实**：
-    #    它实际排除了尖峰却说没剔除，质量层因而看不见异常。
-    #    改为给 MAD 一个**物理下限 1 个 ADC 计数**：读数是整数，MAD < 1
-    #    本就意味着「样本几乎全同」，此时判据退化为「偏离中位 > 5 counts 即离群」，
-    #    既能剔掉尖峰，又能如实计数。饱和削顶时所有样本都在 5 counts 内，
-    #    n_rejected 仍为 0，不会误报。
-    mad = max(mad, 1.0)
-
-    keep = np.abs(v - med) <= k * mad
+    keep = _mad_mask(v, k)
     kv = v[keep]
     if kv.size == 0:                       # 不该发生，兜底
-        return Aggregate(med, float(v.std(ddof=1)), n, 0)
+        return Aggregate(float(np.median(v)), float(v.std(ddof=1)), n, 0)
     return Aggregate(float(kv.mean()),
                      float(kv.std(ddof=1)) if kv.size > 1 else 0.0,
                      int(kv.size), int(n - kv.size))
+
+
+class BurstAggregator:
+    """新版每档100帧合成一个值，再进入原有按扫描周期计数的链路。
+
+    按通道/距离独立缓存，档码或周期变化才封口，避免把超过100帧的
+    异常长档切成多个扫描周期。不完整的档丢弃并计数；旧帧原样通过。
+    暗与信号用同一规则。时间和 sample_count 始终表示完整采集档。
+    full_slot 仅用于回放对照，复现旧版对整档逐帧做 MAD 的结果。
+    """
+
+    def __init__(self, *, full_slot: bool = False):
+        self._skip = 0 if full_slot else BURST_SKIP
+        self._group = 1 if full_slot else BURST_GROUP
+        self._pending = {}
+        self.n_incomplete = 0
+        self.n_rejected = 0       # 被剔除的组所含样本数，不含固定跳过的部分
+        self.n_clipped = 0        # 完整档内所有探测器样本，含切换保护区
+        self.n_clipped_after_skip = 0
+
+    def _finish(self, last, values, times):
+        raw = np.asarray(values, dtype=float)
+        clipped = (raw >= ADC_FULL_SCALE) | (raw <= -ADC_FULL_SCALE - 1)
+        total = int(clipped.sum())
+        after = int(clipped[self._skip:].sum())
+        self.n_clipped += total
+        self.n_clipped_after_skip += after
+        # 档内不拆散 5 帧组，在线 SRS 根据取样段削顶标记排除整轮。
+        groups = raw[self._skip:].reshape(-1, self._group).mean(axis=1)
+        ag = aggregate(groups)
+        self.n_rejected += ag.n_rejected * self._group
+        return replace(last, adc=ag.value, t_host=float(np.mean(times)),
+                       sample_count=len(raw), clipped_count=total,
+                       clipped_after_skip=after)
+
+    def feed(self, f):
+        from srs_cal.protocol import WIRE_PAIRED, SAMPLES_PER_SLOT
+        if f.wire_format != WIRE_PAIRED or f.sample_count != 1:
+            return [f]
+        key = (f.channel, f.distance_cm)
+        identity = (f.cycle_id, f.wavelength_nm)
+        pending = self._pending.get(key)
+        out = []
+        if pending is not None and pending[0] != identity:
+            _, values, times, last, count = pending
+            if count == SAMPLES_PER_SLOT:
+                out.append(self._finish(last, values, times))
+            else:
+                self.n_incomplete += 1
+            pending = None
+        if pending is None:
+            pending = [identity, [], [], f, 0]
+            self._pending[key] = pending
+        # 异常固件一直不切档时也只存100个样本，长度仍计数以便拒绝整档。
+        if pending[4] < SAMPLES_PER_SLOT:
+            pending[1].append(f.adc)
+            pending[2].append(f.t_host)
+        pending[3] = f
+        pending[4] += 1
+        return out

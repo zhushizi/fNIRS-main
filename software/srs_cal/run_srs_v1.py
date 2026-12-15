@@ -46,7 +46,8 @@ DOCS_FIG = _HERE.parent.parent / "docs" / "验证图"
 
 # ---------------------------------------------------------------------------
 def load_measured(data_dir: Path = DATA_DIR,
-                  quiet: bool = False) -> tuple[dict, dict, dict, dict]:
+                  quiet: bool = False, *,
+                  burst_methods: dict | None = None) -> tuple[dict, dict, dict, dict]:
     """把「逐帧」表读成 {块: {(λ,ρ): [逐帧值]}}，暗采单独返回。
 
     读逐帧而不是汇总，是为了能算批均值标准误 —— 相邻帧相关时
@@ -62,7 +63,8 @@ def load_measured(data_dir: Path = DATA_DIR,
     判据按这个顺序：有 adc_net 就是 C；否则看有没有 λ=0 行，有就是 B，
     没有就是 A。只按列名判会把 B 当成 A 再扣一次暗。
 
-    返回 (blocks, dark, era)。blocks **一律是扣暗后的值**，下游不得再扣。
+    返回 (by_era, dark, era, takes)。各块**一律是扣暗后的值**，下游不得再扣。
+    可选的 burst_methods 收集每块实际用到的档内处理方法，供导出时核对。
     era 记每个块来自哪个时代：'slot' = 有暗时隙，'legacy' = 旧固件。
     ⚠️ 两个时代**不能混算**：旧固件只能整场扣一次暗，810 的 4cm 因此
        偏 2~7 倍；加暗时隙后同一块的 810 偏离回到 ±0.03。混在一起
@@ -83,6 +85,10 @@ def load_measured(data_dir: Path = DATA_DIR,
             wb.close()
             continue
         rows = list(wb["逐帧"].values)
+        method = None
+        if burst_methods is not None and "元信息" in wb.sheetnames:
+            method = next((r[1] for r in wb["元信息"].values
+                           if len(r) > 1 and r[0] == "burst_method"), None)
         # 「明细」给出每个 take 的时间戳 —— 用它做全局去重。
         # ⚠️ 采集软件是**累积保存**：每存一次都把本次会话已有的 take 全写进去，
         #    所以后一个文件常常是前一个的超集。不去重会把同一次采集算好几遍，
@@ -142,6 +148,8 @@ def load_measured(data_dir: Path = DATA_DIR,
             pend.append((fp.name, this))
         else:
             for b, combos in this.items():
+                if burst_methods is not None:
+                    burst_methods.setdefault(b, set()).add(method)
                 tgt = by_era["slot"].setdefault(b, {})
                 for k, vals in combos.items():
                     tgt.setdefault(k, []).extend(vals)
@@ -262,7 +270,8 @@ def main(argv=None) -> int:
     except Exception:                                            # noqa: BLE001
         pass
 
-    by_era, dark, era, takes = load_measured(Path(a.data))
+    methods = {}
+    by_era, dark, era, takes = load_measured(Path(a.data), burst_methods=methods)
     # 两个时代不能混算，**同一块也不行** —— 旧固件只能整场扣一次暗，
     # 810 偏 2~7 倍；与新数据合并会把它拖回去。
     if by_era["slot"] and not a.legacy:
@@ -300,6 +309,13 @@ def main(argv=None) -> int:
             print("  排除后一块不剩。")
             return 1
     codes, S, U = measured_slopes(blocks, dark)
+    # 仅标记来源明确且一致的批次，旧表或混采不能冒充新版标定。
+    used_methods = set().union(*(methods.get(c, {None}) for c in codes))
+    if a.legacy:
+        used_methods.add(None)
+    burst_method = next(iter(used_methods)) if len(used_methods) == 1 else None
+    if len(used_methods) > 1:
+        print("  ⚠️ 所选体模的档内处理方法不一致或缺失，建议分开标定。")
     mua_c, musp_c = phantom.interpolate_to(WL)
     sel = [phantom.BLOCK_CODES.index(c) for c in codes]
     nb = len(codes)
@@ -482,12 +498,13 @@ def main(argv=None) -> int:
     if a.emit_cal:
         emit_cal(Path(a.emit_cal), G, dark, codes, disp, s_flat, s_spec, tcost,
                  dropped=drop, at_mueff=a.at_mueff,
+                 burst_method=burst_method,
                  ntk=min((len(takes.get(c, [1])) for c in codes), default=1))
     return 0
 
 
 def emit_cal(path: Path, G, dark: dict, codes, disp, s_flat, s_spec,
-             tcost, dropped=(), at_mueff=None, ntk=1) -> None:
+             tcost, dropped=(), at_mueff=None, ntk=1, burst_method=None) -> None:
     """写标定文件供 online.py 加载。
 
     刻意把**局限性一起写进文件**（`caveats`），而不是只写数值：
@@ -503,6 +520,7 @@ def emit_cal(path: Path, G, dark: dict, codes, disp, s_flat, s_spec,
            for rho in RHO] for _ in WL]
     doc = {
         "version": "v1-preliminary",
+        "burst_method": burst_method,
         "created": datetime.now().isoformat(timespec="seconds"),
         "wavelengths_nm": [float(w) for w in WL],
         "rho_cm": [float(r) for r in RHO],

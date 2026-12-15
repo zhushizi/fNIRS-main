@@ -2,7 +2,7 @@
 """真机验证 L1 的 t_host / cycle_id —— 仿真自检覆盖不到的那一层。
 
     python -m srs_cal.verify_timing                 （在 software/ 下）
-    python -m srs_cal.verify_timing --port COM16 --baud 115200 --seconds 30
+    python -m srs_cal.verify_timing --port COM16 --baud 460800 --seconds 30
 
 仿真自检（selftest 第 9 项）证明的是**逻辑正确**：周期号递增、丢帧能检出、
 跨 feed 边界不乱。它证明不了**真实时序**：
@@ -30,7 +30,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from srs_cal.acquire import DEFAULT_PORT                      # noqa: E402
-from srs_cal.protocol import (FRAMES_PER_CYCLE, FrameStream)  # noqa: E402
+from srs_cal.protocol import (PAIRED_FRAMES_PER_CYCLE as FRAMES_PER_CYCLE,
+                              DEFAULT_BAUD, FrameStream)  # noqa: E402
 
 
 def run(port: str, baud: int, seconds: float) -> int:
@@ -49,7 +50,7 @@ def run(port: str, baud: int, seconds: float) -> int:
     print(f"真机时序验证　{port} @ {baud}　采 {seconds:.0f} 秒")
     print("=" * 72)
 
-    st = FrameStream()
+    st = FrameStream(wire_format="paired")
     batch_sizes: list[int] = []       # 每次 feed 解出多少帧
     batch_times: list[float] = []     # 每次 feed 的 t_host
     cycle_first_t: dict[int, float] = {}
@@ -67,10 +68,11 @@ def run(port: str, baud: int, seconds: float) -> int:
             frames = st.feed(head + rest, t_host=t_arrive)
             if not frames:
                 continue
-            batch_sizes.append(len(frames))
+            batch_sizes.append(sum(f.raw_primary for f in frames))
             batch_times.append(frames[0].t_host)
             for f in frames:
-                cycle_first_t.setdefault(f.cycle_id, f.t_host)
+                if f.channel == 1 and f.cycle_id >= 0:
+                    cycle_first_t.setdefault(f.cycle_id, f.t_host)
     except KeyboardInterrupt:
         print("\n（手动中断）")
     finally:
@@ -188,7 +190,7 @@ def run(port: str, baud: int, seconds: float) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default=DEFAULT_PORT)
-    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--baud", type=int, default=DEFAULT_BAUD)
     ap.add_argument("--seconds", type=float, default=60.0)
     a = ap.parse_args()
     return run(a.port, a.baud, a.seconds)

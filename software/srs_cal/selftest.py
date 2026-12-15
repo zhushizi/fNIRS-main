@@ -814,6 +814,20 @@ def t12_hb_and_physics() -> None:
     _check("12 TOI 越界或浓度为负被标记",
            any(("TOI_raw" in s) or ("负值" in s) for s in r_neg.flags),
            f"TOI_raw {r_neg.toi_raw:.1f}；{r_neg.flags}")
+    from dataclasses import replace
+    r_below = compute_toi(intensities_for(mua_of(-5e-6, 45e-6, wl2), wl2), geom)
+    _check("12 原始 TOI 越界保留诊断值，正负两端都不输出",
+           r_neg.toi_raw > 100 and np.isnan(r_neg.toi)
+           and r_below.toi_raw < 0 and np.isnan(r_below.toi))
+    i_ok = intensities_for(mua_of(*c_true, wl2), wl2)
+    adjusted = [compute_toi(i_ok, replace(geom, b=b)) for b in (-80., 50.)]
+    _check("12 原始值正常但 k/b 校正越界不输出，不截成 0 或 100",
+           all(0 < z.toi_raw < 100 and np.isnan(z.toi)
+               and any("校正后" in flag for flag in z.flags) for z in adjusted))
+    masked = compute_toi(intensities_for(mua_of(60e-6, -8e-6, wl2), wl2),
+                         replace(geom, k=0.5))
+    _check("12 线性校正不能把负浓度包装成正常读数",
+           0 < masked.toi_raw * 0.5 < 100 and np.isnan(masked.toi))
 
     # --- 正常值不应误报 ---------------------------------------------------
     _check("12 正常生理值不触发物理判据",
@@ -1574,7 +1588,7 @@ def t19_online_ui() -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt5 import QtWidgets
 
-    from srs_cal.online import (CAL_DIR, DEFAULT_CAL, SPAN_CHOICES,
+    from srs_cal.online import (CAL_DIR, SPAN_CHOICES,
                                 Calibration, OnlineWindow)
     from srs_cal.protocol import Frame
 
@@ -1608,7 +1622,8 @@ def t19_online_ui() -> None:
 
     tmp = Path(tempfile.mkdtemp(prefix="online_t19_"))
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    win = OnlineWindow(Calibration.load(CAL_DIR / DEFAULT_CAL), archive_dir=tmp)
+    cal = Calibration.load(CAL_DIR / "标定_v5_探头优化_双波长.json")
+    win = OnlineWindow(cal, archive_dir=tmp)
     try:
         _check("19 MBLL 已不挂载；主页 / 调试两页",
                not hasattr(win, "_mbll") and win.tabs.count() == 2
@@ -2081,7 +2096,7 @@ def t21_multichannel_pipelines() -> None:
 
     from PyQt5 import QtWidgets
 
-    from srs_cal.online import CAL_DIR, DEFAULT_CAL, Calibration, OnlineWindow
+    from srs_cal.online import CAL_DIR, Calibration, OnlineWindow
     from srs_cal.protocol import Frame
 
     # 1 号通道用正常信号；2 号故意小一截，这样一旦串台，数值立刻不同。
@@ -2131,8 +2146,8 @@ def t21_multichannel_pipelines() -> None:
 
     def run(feed, view=1):
         tmp = Path(tempfile.mkdtemp(prefix="online_t21_"))
-        w = OnlineWindow(Calibration.load(CAL_DIR / DEFAULT_CAL),
-                         archive_dir=tmp)
+        cal = Calibration.load(CAL_DIR / "标定_v5_探头优化_双波长.json")
+        w = OnlineWindow(cal, archive_dir=tmp)
         w.chk_rec.setChecked(False)
         w.archive = None
         if view != 1:
@@ -2609,8 +2624,9 @@ try:
     import android_embedded_decode as A
     # 读归档：只用标准库，不碰仓库代码（交付包里本来就没有 archive.py）
     with open(arc, "rb") as fh:
-        fh.readline()
+        header = json.loads(fh.readline())
         blob = fh.read()
+    A._SERVICE = A.EmbeddedDecodeService(wire_format=header.get("wire_format", "legacy"))
     REC, FRM = 8 + 26, 26
     recs = [(blob[i:i+8], blob[i+8:i+REC])
             for i in range(0, len(blob) - REC + 1, REC)]
@@ -2665,7 +2681,7 @@ print("@@" + json.dumps(out))
         pipes: dict = {}
         ref: dict = {}
         t0 = float(read_header(arc).get("t0_perf", 0.0))
-        st = FrameStream()
+        st = FrameStream(wire_format=read_header(arc).get("wire_format", "legacy"))
         for t_rel, raw in read_records(arc):
             # ⚠️ 必须走与安卓路径**同样的毫秒量化**再比。
             #    接口里时刻是按毫秒传的（Java 给 t_host_ms），
@@ -2754,6 +2770,532 @@ print("@@" + json.dumps(out))
            f"{AED._body_of(with_dup)['flags']}")
 
 
+def t24_paired_protocol() -> None:
+    """用户确认的新协议：每物理帧两探测器，每档100帧，6档/通道。"""
+    import tempfile
+    from dataclasses import replace
+    from srs_cal.protocol import (FrameStream, parse_paired_frame, build_paired_frame,
+                                  build_cmd, frames_per_cycle, DEFAULT_BAUD)
+    from srs_cal.robust import BURST_METHOD, BurstAggregator
+    from srs_cal.archive import RawArchive, read_header, read_records, replay
+    from srs_cal.decoder import Decoder
+    print("\n[24] 460800 baud / 250Hz / 双探测器同帧协议")
+    raw = bytes.fromhex("55 AA 1A 02 03 00 7F FF FF 00 7F FF FF " + "00 " * 12 + "19")
+    pair = parse_paired_frame(raw)
+    _check("24 截图原始帧直接解析，校验19；先远4cm后近3cm",
+           pair is not None and [(f.channel, f.wavelength_nm, f.distance_cm, f.adc)
+                                 for f in pair] == [(1, 810.0, 4.0, 8388607),
+                                                   (1, 810.0, 3.0, 8388607)])
+    wavelengths = (0.0, 670.0, 770.0, 810.0, 850.0, 950.0)
+    mapped = []
+    for ch in range(1, 5):
+        for slot, wl in enumerate(wavelengths):
+            b = build_paired_frame(wl, -123456, 765432, ch)
+            p = parse_paired_frame(b)
+            mapped.append(b[4] == 6 * (ch - 1) + slot and p[0].channel == ch
+                          and p[0].wavelength_nm == wl and p[0].adc == -123456
+                          and p[1].adc == 765432)
+    _check("24 全部24个档码与有符号负值往返", all(mapped))
+    st = FrameStream(wire_format="paired")
+    corrupt = bytearray(raw); corrupt[-1] ^= 1
+    got = st.feed(b"noise" + bytes(corrupt) + raw[:1], t_host=1.0)
+    got += st.feed(raw[1:17], t_host=1.1)
+    got += st.feed(raw[17:] + raw, t_host=1.2)
+    _check("24 半包粘包/垃圾/坏校验后恢复，统计按物理帧",
+           len(got) == 4 and st.n_frames == 2 and st.n_bad_checksum == 1
+           and got[0].t_host == got[1].t_host)
+    invalid = bytearray(raw); invalid[4] = 24
+    invalid[-1] = sum(invalid[2:25]) & 255
+    _check("24 超出四通道的档码拒绝", parse_paired_frame(invalid) is None)
+    _check("24 波特率及物理帧周期口径",
+           DEFAULT_BAUD == 460800 and frames_per_cycle(1, "paired") == 600
+           and frames_per_cycle(4, "paired") == 2400)
+    _check("24 下行启停/档位/通道字节保持不变",
+           build_cmd(True, 100, 2).hex().upper()
+           == "55AA1A01016402" + "00" * 18 + "82")
+
+    # 恒定光强，逐包给真实4ms间隔。暗和亮可具有不同符号。
+    net = {670.0: (6000, 60000), 770.0: (14000, 90000)}
+    records = []
+    for cycle in range(6):
+        for wl in wavelengths:
+            far, near = (0, 0) if wl == 0 else net.get(wl, (10000, 70000))
+            b = build_paired_frame(wl, far + 300, near - 500)
+            for i in range(100):
+                records.append((len(records) / 250.0, b))
+    st = FrameStream(wire_format="paired")
+    frames = []
+    for t, b in records:
+        frames.extend(st.feed(b, t_host=t))
+    _check("24 600帧一轮，连续暗帧不重复计周期",
+           st.n_cycles == 6 and st.n_short_cycles == 0 and st.n_frames == 3600
+           and [f.cycle_id for f in frames[:200]] == [0] * 200)
+    agg = BurstAggregator()
+    slots = [v for f in frames for v in agg.feed(f)]
+    _check("24 一档100帧各合成远近一个值，时间取档中心",
+           len(slots) == 70 and all(f.sample_count == 100 for f in slots)
+           and abs(slots[0].t_host - 0.198) < 1e-12
+           and slots[0].adc == 300 and slots[1].adc == -500)
+    # 20 帧切换偏移落在旧版逐帧 MAD 以内，后 80 帧叠加周期为 5 的零均值信号。
+    noisy = []
+    for i, f in enumerate(frames[:402]):
+        j = (i // 2) % 100
+        delta = 100 if j < 20 else (-100, -50, 0, 50, 100)[j % 5]
+        noisy.append(replace(f, adc=f.adc + delta))
+    full = BurstAggregator(full_slot=True)
+    old = [v for f in noisy for v in full.feed(f)]
+    settled = BurstAggregator()
+    new = [v for f in noisy for v in settled.feed(f)]
+    _check("24 灭灯和亮灯、远近两路均跳过切换段，5帧周期干扰抵消",
+           len(new) == len(old) == 4 and new == slots[:4]
+           and all(o.adc - n.adc == 20 for o, n in zip(old, new))
+           and settled.n_rejected == 0)
+    noisy[0] = replace(noisy[0], adc=8388607)
+    noisy[57] = replace(noisy[57], adc=-8388608)
+    noisy[299] = replace(noisy[299], adc=8000000)
+    settled = BurstAggregator()
+    clean = [v for f in noisy for v in settled.feed(f)]
+    _check("24 正负削顶分开记录切换段和取样段，异常组整组剔除",
+           [s.adc for s in clean] == [s.adc for s in slots[:4]]
+           and [(s.clipped_count, s.clipped_after_skip) for s in clean]
+           == [(1, 0), (1, 1), (0, 0), (0, 0)]
+           and (settled.n_clipped, settled.n_clipped_after_skip, settled.n_rejected)
+           == (2, 1, 10)
+           and settled.feed(clean[0]) == [clean[0]])
+    broken = FrameStream(wire_format="paired")
+    for idx, (t, b) in enumerate(records[:601]):
+        if idx != 110:  # 丢掉670档一帧
+            broken.feed(b, t_host=t)
+    _check("24 少一帧的周期会被检出", broken.n_short_cycles == 1)
+    agg_bad = BurstAggregator()
+    partial = [f for f in frames[:402] if f.t_host != records[110][0]]
+    bad_slots = [v for f in partial for v in agg_bad.feed(f)]
+    _check("24 不完整波长档不冒充完整周期值",
+           agg_bad.n_incomplete == 2 and all(f.is_dark for f in bad_slots))
+
+    with tempfile.TemporaryDirectory() as td:
+        ar = RawArchive(td)
+        # 两个逻辑样本拆开喂，仍保证原始包只写一次。
+        for f in frames[:1200]:
+            ar.write([f])
+        path = ar.current_path
+        ar.close()
+        restored = replay(path)
+        _check("24 新归档每包只存一次，明确协议版本，回放逐样本相同",
+               read_header(path)["wire_format"] == "paired"
+               and len(list(read_records(path))) == 600
+               and restored == frames[:1200])
+
+    dec = Decoder(need=2)
+    pts = []
+    for t, b in records:
+        pts.extend(dec.feed_bytes(b, t_host=t))
+    _check("24 新字节流走生产解码器：6轮只出4点，不按100帧重复出点",
+           len(pts) == 4 and all(p.n_cycles == 2 for p in pts), f"{len(pts)} 点")
+    ref = compute_toi(np.array([[60000., 6000.], [90000., 14000.]]), dec._geom)
+    _check("24 扣暗/远近顺序与直接反演一致，出点间隔2.4秒",
+           len(pts) == 4 and all(abs(p.rso2 - ref.toi) < 1e-10 for p in pts)
+           and np.allclose(np.diff([p.t for p in pts]), 2.4),
+           f"TOI {[p.rso2 for p in pts]}，参考 {ref.toi:.6f}")
+    offline = Decoder(need=2)
+    replay_pts = offline.feed_frames(frames)
+    _check("24 新协议字节流和Frame回放输出一致", replay_pts == pts)
+    # 通道交错，第二路与第一路保持不同光强，不能混暗或混窗。
+    multi = Decoder(need=2)
+    multi_pts = []
+    for t, b in records:
+        p = parse_paired_frame(b)
+        for ch in range(1, 5):
+            mult = ch
+            bch = build_paired_frame(p[0].wavelength_nm, p[0].adc * mult,
+                                     p[1].adc * mult, ch)
+            multi_pts.extend(multi.feed_bytes(bch, t_host=t))
+    _check("24 四通道交错，各自6轮/4点，独立扣暗与滑窗",
+           len(multi_pts) == 16 and multi.channels() == (1, 2, 3, 4)
+           and all(multi.stats()["cycles_by_channel"][c] == 6 for c in range(1, 5))
+           and all(abs(p.rso2 - ref.toi) < 1e-10 for p in multi_pts))
+
+    sequential = FrameStream(wire_format="paired")
+    for ch in range(1, 5):
+        for t, b in records[:600]:
+            p = parse_paired_frame(b)
+            sequential.feed(build_paired_frame(p[0].wavelength_nm, p[0].adc,
+                                                p[1].adc, ch),
+                            t_host=t + (ch - 1) * 2.4)
+    _check("24 四通道顺序扫描9.6秒，先发的通道不会被误判静默",
+           sequential.n_active == 4)
+
+    with tempfile.TemporaryDirectory() as td:
+        ar = RawArchive(td)
+        ar.write(frames)
+        path = ar.current_path
+        ar.close()
+        from mbll_decoder.run import load
+        times, intensities, ch = load(path, rho=3.0, channel=1)
+        _check("24 MBLL读取新归档：100帧不被误认成100周期",
+               ch == 1 and len(times) == 5
+               and np.allclose(np.diff(times), 2.4)
+               and np.allclose(intensities, np.array([[60000.], [90000.]])),
+               f"{len(times)} 点，光强形状 {intensities.shape}")
+
+    # 真界面入口，不启动线程、不连接串口。Qt插件目录由测试环境指定。
+    from PyQt5 import QtWidgets
+    from srs_cal import acquire as acq
+    from srs_cal.online import CAL_DIR, DEFAULT_CAL, OnlineWindow, Calibration
+    from srs_cal.rawview import RawFrameViewer
+    from collections import deque
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    class Worker:
+        def __init__(self):
+            self.stream = FrameStream(wire_format="paired")
+        def send(self, payload):
+            pass
+        def stop(self):
+            pass
+
+    win = acq.MainWindow(simulate=False)
+    win.chk_print.setChecked(False)
+    win.worker = Worker()
+    try:
+        win.spn_frames.setValue(20)
+        win.start_capture("A2")
+        for i in range(0, len(frames), 128):
+            win.on_frames(frames[i:i + 128])
+        _check("24 标定采集使用100帧档均值，20个样本恰好覆盖两轮10组合",
+               len(win.takes) == 1 and win.takes[0].complete()
+               and all(n == 2 for n in win.takes[0].count.values())
+               and win.takes[0].mean[(670.0, 4.0)] == 6000
+               and win.takes[0].mean[(670.0, 3.0)] == 60000)
+        _check("24 标定界面默认460800，采集结束不丢同批剩余数据，原始缓存保留双探测器",
+               win.cmb_baud.currentText() == "460800"
+               and win._frames_seen == win._n_chan_ok == 3600
+               and len(win.raw_buf) == 7200)
+        win._tick_darkstat()
+        _check("24 暗统计取完整档，最新物理帧窗口没有暗帧时仍保留统计",
+               "300" in win.lbl_darkstat.text() and "-500" in win.lbl_darkstat.text())
+        with tempfile.TemporaryDirectory() as td:
+            from srs_cal.run_srs_v1 import load_measured
+            acq.write_workbook(Path(td) / "标定采集_测试.xlsx", win.takes)
+            methods = {}
+            by_era, _, _, _ = load_measured(Path(td), quiet=True, burst_methods=methods)
+            _check("24 标定采集表传递档内处理方法及净光强",
+                   methods == {"A2": {BURST_METHOD}}
+                   and by_era["slot"]["A2"][(670., 4.)] == [6000, 6000])
+        win.start_capture("A3")
+        win.on_frames(noisy[:400] + frames[400:1200] + frames[1202:2402])
+        _check("24 灭灯少一帧时不沿用前轮暗值，未凑够两轮不提前完成",
+               win.capturing == "A3" and win.n_captured == 10
+               and win.n_no_dark == 10 and win.live_net[(670., 4.)].text() == "等暗帧")
+        win.on_frames(frames[2402:3602])
+        _check("24 采集表报告取样段削顶，后续完整周期正常收尾",
+               win.capturing is None and win.takes[-1].clipped_after_skip == 1
+               and "削顶" in win.lbl_banner.text()
+               and win.takes[-1].mean[(670., 4.)] == 6000)
+        probe = FrameStream(wire_format="paired").feed(
+            build_paired_frame(810, -123456, 765432), t_host=0)
+        viewer = RawFrameViewer(win, deque([(i, 0., f) for i, f in enumerate(probe)],
+                                          maxlen=20))
+        viewer.show()
+        viewer.refresh()
+        _check("24 原始帧查看器远近ADC字段不串位",
+               viewer.table.item(0, 4).text() == "FFFE1DC0"
+               and viewer.table.item(1, 4).text() == "000BADF8"
+               and viewer.table.item(0, 8).text() == "全零")
+        viewer.close()
+
+        # 实时曲线有独立的原始帧消费入口，验证实际送到图上的数据。
+        win.raw_buf.clear()
+        win.raw_buf.extend((i, f.t_host, f) for i, f in enumerate(frames[:1200]))
+        win.open_live_plot()
+        plot = win._plot_win
+        plot.refresh()
+        _check("24 实时曲线每波长每轮只画一个档均值，按同档远近值算斜率",
+               all(np.allclose(plot.curve[(670., rho)].getData()[0], [0.598])
+                   for rho in (3., 4.))
+               and np.array_equal(plot.curve[(670., 3.)].getData()[1], [60000.])
+               and np.array_equal(plot.curve[(670., 4.)].getData()[1], [6000.])
+               and np.array_equal(plot.dcurve[3.].getData()[1], [-500.])
+               and np.array_equal(plot.scurve[670.].getData()[1], [1.]))
+
+        # 模拟后续批次，第一轮的950档由下一档封口。第二轮670扣暗后为负。
+        plot_stream = FrameStream(wire_format="paired")
+        for t, b in records[:600]:
+            plot_stream.feed(b, t_host=t)
+        tail = []
+        for i, (t, b) in enumerate(records[600:1801]):
+            if 100 <= i < 200:
+                b = build_paired_frame(670., 200, -600)
+            if i == 650:   # 第三轮灭灯档缺一帧，不允许沿用第二轮的暗值
+                continue
+            tail.extend(plot_stream.feed(b, t_host=t))
+        win.raw_buf.extend((i, f.t_host, f) for i, f in enumerate(tail, start=1200))
+        plot.refresh()
+        x, y = plot.curve[(670., 3.)].getOriginalDataset()
+        _, slope = plot.scurve[670.].getOriginalDataset()
+        _check("24 实时曲线保留负光强，非正斜率断线，缺暗轮次留空",
+               np.allclose(x, [0.598, 2.998, 5.398])
+               and np.array_equal(y[:2], [60000., -100.]) and np.isnan(y[2])
+               and slope[0] == 1. and np.isnan(slope[1:]).all()
+               and plot._n_no_dark == 5 and plot._n_bad_log == 1)
+        win.cmb_chan.setCurrentIndex(win.cmb_chan.findData(2))
+        plot.refresh()
+        _check("24 实时曲线切换通道后不显示前一通道的读数",
+               not plot.series[(670., 3.)][0] and not plot.slope[670.][0])
+        plot.close()
+    finally:
+        win.worker = None
+        win.close()
+
+    with tempfile.TemporaryDirectory() as td:
+        cal = Calibration.load(CAL_DIR / DEFAULT_CAL)
+        online = OnlineWindow(cal, archive_dir=Path(td))
+        online.spn_avg.setValue(2)
+        online.worker = Worker()
+        try:
+            from srs_cal.robust import CYCLE_METHOD
+            online.chk_rec.setChecked(True)
+            online._start_record()
+            online._on_frames(frames)
+            online._stop_record()
+            recorded = next(Path(td).glob("*.srsraw"))
+            meta = read_header(recorded)
+            _check("24 在线归档保留每个原始包，记录联合筛选方法和起始窗口",
+                   meta["cycle_method"] == CYCLE_METHOD and meta["avg_cycles_at_start"] == 2
+                   and [raw for _, raw in read_records(recorded)] == [raw for _, raw in records])
+            _check("24 在线界面按两周期平均出4点，波特率和计数与采集端相同",
+                   online.cmb_baud.currentText() == "460800"
+                   and online._frames == online.pipe.n_frames == 3600
+                   and len(online.toi_hist) == 4)
+            wl = [770., 810., 850.]
+            expected_I = np.array([net.get(w, (10000, 70000))[::-1] for w in wl])
+            _check("24 默认三波长试标定的增益与反演和界面波长一致",
+                   cal.calibrated and online.pipe._wl == list(online.c_mua) == wl
+                   and online.tbl.rowCount() == len(wl)
+                   and np.array_equal(online.last_I, expected_I)
+                   and np.allclose(online.last_res.slope,
+                                   np.log10(expected_I[:, 0] / expected_I[:, 1]) - cal.gain))
+            p = online.pipe
+            p.reset()
+            for f in slots[:26]:
+                # 第一次灭灯削顶，950 非反演波长也削顶。其余档不变。
+                if (f.is_dark and f.cycle_id == 0 and f.distance_cm == 4) or f.wavelength_nm == 950:
+                    f = replace(f, clipped_count=1, clipped_after_skip=1)
+                p.feed(f, 2)
+            clips = [str(q) for q in p.last_qflags if q.code == "adc_clip"]
+            _check("24 在线削顶告警覆盖插值左端暗档，忽略停用波长",
+                   len(clips) == 1 and "灭灯/4cm" in clips[0] and "950" not in clips[0])
+            _check("24 用于插值的暗档削顶，整轮排除并保留其他有效轮",
+                   np.array_equal(p.last_keep, [False, True]) and p.last_n == 1
+                   and np.array_equal(p.last_I, expected_I))
+            for f in slots[26:38]:
+                p.feed(f, 2)
+            _check("24 削顶档离开平均窗口后告警消失",
+                   not any(q.code == "adc_clip" for q in p.last_qflags))
+
+            # 第一轮远端 770 尖峰。同轮近端只有 2 个计数的扰动，也应同步排除。
+            p.reset()
+            online.spn_avg.setValue(4)
+            noisy_slots = []
+            for f in slots[:50]:
+                if f.cycle_id == 0 and f.wavelength_nm == 770:
+                    f = replace(f, adc=f.adc + (999 if f.distance_cm == 4 else 2))
+                if f.cycle_id == 1 and f.wavelength_nm == 950:
+                    f = replace(f, adc=0)  # 非反演波长不影响筛选
+                noisy_slots.append(f)
+            online._on_frames(noisy_slots)
+            online._refresh()
+            _check("24 同步排除尖峰所在整轮，界面显示实际参与的周期数",
+                   np.array_equal(p.last_keep, [False, True, True, True])
+                   and np.array_equal(p.last_I, expected_I) and p.last_rejected == 1
+                   and "共同有效 3/4" in online.lbl_sub.text())
+
+            p.reset()
+            for f in slots[:50]:
+                if f.cycle_id == 1 and f.key == (810., 4.):
+                    continue
+                p.feed(replace(f, adc=f.adc + f.cycle_id) if not f.is_dark else f, 4)
+            _check("24 缺少一档，整轮跳过，不能用相邻周期的该档补齐",
+                   p.n_incomplete_cycles == 1 and p.last_res is None
+                   and all(len(d) == 3 for d in p.win.values()))
+            for f in slots[50:62]:
+                p.feed(replace(f, adc=f.adc + f.cycle_id) if not f.is_dark else f, 4)
+            _check("24 缺档后各路恢复同步，实际取第 0、2、3、4 轮",
+                   p.last_n == 4 and np.allclose(p.last_I, expected_I + 2.25))
+
+            p.reset()
+            online.spn_avg.setValue(1)
+            # 本组仿真 TOI 约 91，测试中将警戒线设为 95，以覆盖实际积分分支。
+            p.bl.auc.rel_drop = 0.05
+            p.bl.auc.reset(100.)
+            online._on_frames([replace(f, adc=0) if f.cycle_id == 1 and f.key == (770., 4.)
+                               else f for f in slots[:26]])
+            online._refresh()
+            _check("24 无共同有效周期时断线，界面不重复上一个 TOI",
+                   p.last_n == 0 and np.isnan(p.last_res.toi) and p.last_derived is None
+                   and np.isnan(p.toi_hist[-1]) and online.lbl_toi.text() == "—"
+                   and online.tbl.item(0, 0).text() == "—")
+            online._on_frames(slots[26:38])
+            _check("24 下一轮有效信号自动恢复", p.last_n == 1
+                   and np.isfinite(p.toi_hist[-1]) and np.array_equal(p.last_I, expected_I))
+            after_gap = p.bl.auc.seconds
+            online._on_frames(slots[38:50])
+            _check("24 AUC 跳过缺测区间，恢复后只累计连续有效时长",
+                   after_gap == 0 and np.isclose(p.bl.auc.seconds, 2.4))
+
+            p.reset()
+            for f in slots[:38]:
+                if f.cycle_id == 1 and f.is_dark:
+                    continue
+                p.feed(f, 1)
+            _check("24 缺暗时不跨两轮插值，下一对相邻灭灯恢复",
+                   len(p.toi_hist) == 1 and np.array_equal(p.last_I, expected_I))
+
+            # 原始负 TOI 数据的净光强，取自 20261211_134326 中的异常轮次。
+            # 移除削顶标记单测反演出口，确保保护不依赖 ADC 告警。
+            unphysical = {770.: (3489992, 2133906), 810.: (3566015, 2934020),
+                          850.: (4009335, 3757014)}
+            p.reset()
+            p.bl.auc.rel_drop = 0.05
+            p.bl.auc.reset(100.)
+            bad = []
+            for f in slots[:26]:
+                if f.cycle_id == 1 and f.wavelength_nm in unphysical:
+                    near, far = unphysical[f.wavelength_nm]
+                    f = replace(f, adc=near - 500 if f.distance_cm == 3. else far + 300)
+                bad.append(f)
+            online._on_frames(bad)
+            online._refresh()
+            pt = Decoder()._point(1, p)
+            _check("24 负 TOI 保留原始解，显示缺测，曲线断开并暂停基线与 AUC",
+                   p.last_res.toi_raw < 0 and np.isnan(p.last_res.toi)
+                   and p.last_n == 1 and np.isnan(p.toi_hist[-1])
+                   and p.bl.state.n_have == 1 and p.bl.auc.seconds == 0
+                   and online.lbl_toi.text() == "—" and "TOI 无效" in online.lbl_sub.text()
+                   and online.cells["thi_abs"].text() == "—")
+            _check("24 解码器异常点保留时间和告警，血氧与浓度均为空",
+                   pt.rso2 is pt.hbo is pt.hbr is pt.thb is pt.thi is pt.d_toi is None
+                   and pt.t > 0 and any("TOI_raw" in s for s in pt.flags))
+            online._on_frames(slots[26:38])
+            online._refresh()
+            _check("24 有效信号恢复后重新给出 TOI，不跨异常点累计",
+                   np.isfinite(p.last_res.toi) and p.bl.state.n_have == 2
+                   and p.bl.auc.seconds == 0 and online.lbl_toi.text() != "—")
+
+            p.reset()
+            online.spn_avg.setValue(2)
+            online._on_frames([replace(f, clipped_count=1, clipped_after_skip=1)
+                               if f.cycle_id == 1 and f.is_dark and f.distance_cm == 4
+                               else f for f in slots[:26]])
+            _check("24 两轮共用的灭灯取样段削顶，两轮都不出值",
+                   p.last_clipped_cycles == 2 and p.last_n == 0
+                   and np.isnan(p.last_res.toi) and not p.last_keep.any())
+            p.reset()
+            online._on_frames([replace(f, clipped_count=1, clipped_after_skip=0)
+                               if f.key == (770., 4.) else f for f in slots[:26]])
+            _check("24 仅切换段削顶时保留净光强并告警",
+                   p.last_n == 2 and p.last_clipped_cycles == 0 and np.isfinite(p.last_res.toi)
+                   and any(q.code == "adc_clip" for q in p.last_qflags))
+            p.reset()
+            online._on_frames([replace(f, adc=f.adc + 9000, clipped_count=1, clipped_after_skip=1)
+                               if f.cycle_id == 0 and f.key == (770., 4.) else f for f in slots[:26]])
+            _check("24 反演光强取样段削顶不参与均值，保留其他周期",
+                   np.array_equal(p.last_keep, [False, True])
+                   and np.array_equal(p.last_I, expected_I))
+        finally:
+            online.worker = None
+            online._stop_record()
+            online.close()
+
+
+def t25_filter_view() -> None:
+    """从新协议字节流和归档到滤波波形与频谱，无需串口设备。"""
+    import tempfile
+    from PyQt5 import QtWidgets
+    from srs_cal.archive import RawArchive, read_records
+    from srs_cal.filter_view import FilterWindow, WAVELENGTHS
+    from srs_cal.protocol import FrameStream, build_paired_frame
+
+    print("\n[25] 串口滤波与频谱")
+    st = FrameStream(wire_format="paired")
+    frames = []
+    for w in (0., *WAVELENGTHS, 0.):
+        for i in range(100):
+            if w == 770. and i == 0:
+                continue
+            ripple = round(5000 * np.sin(2 * np.pi * i / 5))
+            frames.extend(st.feed(build_paired_frame(w, 20000 + ripple, 50000 + 2*ripple),
+                                  t_host=len(frames) / 500.))
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    win = FilterWindow()
+    try:
+        # 分批接收，以档码切换作为完整档边界。
+        win.on_frames(frames[:300])
+        win.refresh()
+        _check("25 未封口的波长档不会产生频谱", not win.slots.latest)
+        win.on_frames(frames[300:])
+        win.refresh()
+        _, before, after = win.spectra[810.]
+        x, y = before.getData()
+        _, fy = after.getData()
+        _check("25 五个波长独立显示，99帧档跳过，50Hz峰被压低",
+               tuple(win.waveforms) == WAVELENGTHS and len(win.slots.latest) == 4
+               and win.slots.invalid == 1 and x[np.argmax(y)] == 50.
+               and fy[np.argmax(y)] < max(y) - 10.)
+        win.mode.setCurrentIndex(win.mode.findData("bandpass"))
+        win.upper.setValue(40.)
+        win.refresh()
+        _check("25 带通上限错误时保留原始曲线并停画滤波结果",
+               "上限" in win.summary.text() and before.getData()[0] is not None
+               and after.getData()[0] is None)
+        win.upper.setValue(70.)
+        win.detector.setCurrentIndex(1)
+        win.refresh()
+        _, raw_curve, _ = win.waveforms[810.]
+        _check("25 修正带通参数后重画，切换到远端读数",
+               after.getData()[0] is not None
+               and np.ptp(raw_curve.getData()[1]) < 10000.)
+        with tempfile.TemporaryDirectory() as directory:
+            ar = RawArchive(directory)
+            ar.write(frames)
+            path = ar.current_path
+            ar.close()
+            records = list(read_records(path))
+            _check("25 归档尾部读取对齐原始记录，窗口加载归档后保留四个完整档",
+                   list(read_records(path, last=4)) == records[-4:]
+                   and win.open_archive(path) and len(win.slots.latest) == 4)
+    finally:
+        win.close()
+
+
+def t26_joint_cycles() -> None:
+    from srs_cal.robust import aggregate_cycles
+
+    print("\n[26] 多波长、双距离联合筛选")
+    x = np.full((6, 3, 2), 1000.) + np.arange(6)[:, None, None]
+    x[0, 0, 0] = 10000
+    x[1, 1, 1] = 20000
+    x[1, 2, 0] = -1
+    mean, keep, rejected = aggregate_cycles(x)
+    _check("26 同轮多路异常只丢一轮，单路异常数单独统计",
+           np.array_equal(keep, [False, False, True, True, True, True])
+           and rejected == 3 and np.array_equal(mean, x[2:].mean(axis=0)))
+
+    x = np.ones((3, 2, 2))
+    x[0, 0, 0], x[1, 0, 1], x[1, 1, 1] = np.nan, np.inf, 0
+    mean, keep, rejected = aggregate_cycles(x)
+    _check("26 短窗口跳过 MAD 仍剔除非有限值和非正净光强",
+           np.array_equal(keep, [False, False, True])
+           and rejected == 3 and np.array_equal(mean, x[2]))
+
+    x = np.ones((4, 2, 2)) * 100
+    for i in range(4):
+        x[i, i // 2, i % 2] = 999
+    mean, keep, rejected = aggregate_cycles(x)
+    _check("26 每路各有可用样本但无共同轮次，明确缺测",
+           not keep.any() and rejected == 4 and np.isnan(mean).all())
+
+
 def main() -> int:
     print("=" * 72)
     print("srs_cal 自检 —— 新硬件 (670/770/810/850 nm, ρ=3.0/4.0 cm)")
@@ -2769,7 +3311,8 @@ def main() -> int:
                t17_derived_quantities, t18_baseline_manager,
                t19_online_ui, t20_acquire_channel,
                t21_multichannel_pipelines, t22_decoder_standalone,
-               t23_android_bundle):
+               t23_android_bundle, t24_paired_protocol, t25_filter_view,
+               t26_joint_cycles):
         fn()
     n_ok = sum(1 for _, ok in _RESULTS if ok)
     print("\n" + "=" * 72)

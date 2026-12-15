@@ -51,11 +51,11 @@ _SERVICE: "EmbeddedDecodeService | None" = None
 class EmbeddedDecodeService:
     """把 `Decoder` 包进现有的 JSON 消息信封里。本类不含任何算法。"""
 
-    def __init__(self, server_id: str = SERVER_ID) -> None:
+    def __init__(self, server_id: str = SERVER_ID, *, wire_format: str = "paired") -> None:
         self.server_id = server_id
         self._seq = 0
         self._hello_ok = False
-        self._decoder = Decoder()
+        self._decoder = Decoder(wire_format=wire_format)
         self._serial_bytes_total = 0
         self._serial_chunks = 0
         self._points_sent = 0

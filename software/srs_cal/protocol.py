@@ -1,6 +1,17 @@
 # -*- coding: utf-8 -*-
 """样机串口协议 —— 26 字节定长数据帧的解析与流式拆包。
 
+2026-12-10 新协议（wire_format="paired"，实机入口默认）：
+    [0:2] 55 AA；[2] 1A；[3] 02；[4] (通道-1)*6 + 档码。
+    档码 0~5 = 灭灯/670/770/810/850/950 nm，通道 1~4。
+    [5:9] 远端4cm ADC；[9:13] 近端3cm ADC，均大端有符号 int32。
+    [13:25] 预留；[25] sum(bytes[2:25]) & 0xFF。
+    460800 baud，250 个物理帧/s，每档连续100帧，一通道一轮600帧。
+    下行指令不变。一个物理帧展开为远/近两个 Frame 样本，raw 不变。
+    不自动猜版本：旧归档及旧模拟器显式走 legacy，防止错位解析。
+
+以下为旧协议（legacy，保留用于历史归档）的说明：
+
 帧格式（由实机日志逐帧反推，7 帧全部对上，含校验）：
 
     偏移  长度  含义
@@ -37,6 +48,13 @@ from dataclasses import dataclass, replace
 HEADER = b"\x55\xAA"
 FRAME_LEN = 26
 FRAME_TYPE_DATA = 0x02
+WIRE_LEGACY = "legacy"
+WIRE_PAIRED = "paired"
+DEFAULT_BAUD = 460800
+SAMPLE_RATE_HZ = 250.0             # 总物理帧率，不是完整光谱扫描率
+SAMPLES_PER_SLOT = 100
+SLOTS_PER_CHANNEL = 6
+PAIRED_FRAMES_PER_CYCLE = SAMPLES_PER_SLOT * SLOTS_PER_CHANNEL
 
 # 波长码 0x00 = **LED 全灭的暗时隙**（固件 2026-10-10 新增）。
 # 每个扫描周期排在最前，两个探测器各一帧，所以一周期从 10 帧变 12 帧。
@@ -95,7 +113,7 @@ CHANNELS_ALL = tuple(range(CHANNEL_MIN, CHANNEL_MAX + 1))
 FRAMES_PER_CYCLE = (1 + len(WAVELENGTH_BY_CODE)) * len(DISTANCE_BY_CODE)
 
 
-def frames_per_cycle(n_active: int = 1) -> int:
+def frames_per_cycle(n_active: int = 1, wire_format: str = WIRE_LEGACY) -> int:
     """串口上一个完整扫描周期的帧数 = 单通道帧数 × 活跃通道数。
 
     2026-10-29 实测：开通道 2 后帧率 7.9 → 15.6 帧/s，而每个通道自己的
@@ -105,7 +123,8 @@ def frames_per_cycle(n_active: int = 1) -> int:
     `n_active` 应当取**回传里真的见过帧**的通道数（见 `FrameStream.n_active`），
     不是下发过几个通道 —— 下发了不等于设备开了。
     """
-    return FRAMES_PER_CYCLE * max(1, int(n_active))
+    per = PAIRED_FRAMES_PER_CYCLE if wire_format == WIRE_PAIRED else FRAMES_PER_CYCLE
+    return per * max(1, int(n_active))
 
 # 周期起点标志：暗时隙 + 最近的那个距离（实测帧序 (0,3cm) → (0,4cm) → (670,3cm) …）
 CYCLE_START_DISTANCE_CM = min(DISTANCE_BY_CODE.values())
@@ -166,7 +185,7 @@ def checksum(frame: bytes) -> int:
 class Frame:
     wavelength_nm: float
     distance_cm: float
-    adc: int
+    adc: int | float
     channel: int
     raw: bytes
 
@@ -194,6 +213,16 @@ class Frame:
     # 两者都有默认值，所有既有调用无需改动。
     t_host: float = 0.0
     cycle_id: int = -1
+    wire_format: str = WIRE_LEGACY
+    sample_count: int = 1
+    # 合成档才填写。逐个探测器计数，饱和检测在分组、剔除离群值之前。
+    clipped_count: int = 0
+    clipped_after_skip: int = 0
+
+    @property
+    def raw_primary(self) -> bool:
+        """一物理帧只归档/计数一次；paired 的远端样本携带主记录。"""
+        return self.wire_format != WIRE_PAIRED or self.distance_cm == 4.0
 
     @property
     def key(self) -> tuple[float, float]:
@@ -225,6 +254,19 @@ def parse_frame(buf: bytes) -> Frame | None:
                  channel=buf[10], raw=bytes(buf))
 
 
+def parse_paired_frame(buf: bytes) -> tuple[Frame, Frame] | None:
+    """新版一帧两探测器，返回远端、近端；未知通道/档码拒绝。"""
+    if (len(buf) != FRAME_LEN or not buf.startswith(HEADER)
+            or buf[2] != FRAME_LEN or buf[3] != FRAME_TYPE_DATA
+            or checksum(buf) != buf[-1] or not 0 <= buf[4] < 24):
+        return None
+    channel, slot = divmod(buf[4], SLOTS_PER_CHANNEL)
+    wl = 0.0 if slot == 0 else WAVELENGTH_BY_CODE[slot]
+    return tuple(Frame(wl, rho, int.from_bytes(buf[start:start + 4], "big", signed=True),
+                       channel + 1, bytes(buf), wire_format=WIRE_PAIRED)
+                 for rho, start in ((4.0, 5), (3.0, 9)))
+
+
 class FrameStream:
     """字节流 → 帧。按帧头同步，容忍粘包/半包/垃圾字节。
 
@@ -251,7 +293,14 @@ class FrameStream:
     # 比周期长到不会被一次抖动误判，又比操作者点开关的反应时间短。
     ACTIVE_WINDOW_S = 5.0
 
-    def __init__(self, clock=time.perf_counter) -> None:
+    def __init__(self, clock=time.perf_counter, *, wire_format=WIRE_LEGACY) -> None:
+        if wire_format not in (WIRE_LEGACY, WIRE_PAIRED):
+            raise ValueError(f"未知协议版本：{wire_format}")
+        self.wire_format = wire_format
+        # 四通道顺序发送一轮需9.6s，不能沿用旧协议5s的静默阈值。
+        if wire_format == WIRE_PAIRED:
+            self.ACTIVE_WINDOW_S = 12.0
+        self._slots = {}  # ch -> [上一个档码, 本周期六档计数, 顺序正确]
         self._buf = bytearray()
         self.n_frames = 0
         self.n_dropped = 0
@@ -306,6 +355,7 @@ class FrameStream:
         self._buf.clear()
         self.n_frames = self.n_dropped = self.n_bad_checksum = 0
         self._cyc.clear()
+        self._slots.clear()
         self._t_last = 0.0
         self._last_ch = EXPECTED_CHANNEL
 
@@ -353,35 +403,81 @@ class FrameStream:
             if len(self._buf) < FRAME_LEN:
                 break
             cand = bytes(self._buf[:FRAME_LEN])
-            fr = parse_frame(cand)
+            fr = (parse_paired_frame(cand) if self.wire_format == WIRE_PAIRED
+                  else parse_frame(cand))
             if fr is None:
                 # 可能是数据里恰好出现 55 AA。只吃掉这一个帧头再找下一个。
-                if cand[2] == FRAME_LEN and cand[3] == FRAME_TYPE_DATA:
+                if (cand[2] == FRAME_LEN and cand[3] == FRAME_TYPE_DATA
+                        and checksum(cand) != cand[-1]):
                     self.n_bad_checksum += 1
                 del self._buf[:2]
                 self.n_dropped += 2
                 continue
             del self._buf[:FRAME_LEN]
             self.n_frames += 1
-            out.append(self._stamp(fr, t))
+            if self.wire_format == WIRE_PAIRED:
+                out.extend(self._stamp_paired(fr, t))
+            else:
+                out.append(self._stamp(fr, t))
         return out
 
+    def _stamp_paired(self, pair, t: float) -> list[Frame]:
+        """按档码跳变识别扫描轮次；连续100个暗帧仅开启一轮。"""
+        ch = pair[0].channel
+        slot = pair[0].raw[4] % SLOTS_PER_CHANNEL
+        st = self._cyc.setdefault(ch, [-1, 0, 0, 0, t])
+        prev, counts, ordered = self._slots.get(ch, (-1, [0] * 6, True))
+        if slot == 0 and prev != 0:
+            if st[0] >= 0 and (counts != [SAMPLES_PER_SLOT] * 6 or not ordered):
+                st[2] += 1
+            st[0] += 1
+            st[1] += 1
+            st[3] = 0
+            counts, ordered = [0] * 6, True
+        elif prev != -1 and slot != prev and slot != prev + 1:
+            ordered = False
+        counts[slot] += 1
+        self._slots[ch] = (slot, counts, ordered)
+        st[3] += 1
+        st[4] = t
+        self._last_ch, self._t_last = ch, t
+        return [replace(f, t_host=t, cycle_id=st[0]) for f in pair]
 
-def split_fields(raw: bytes) -> list[str]:
+
+def split_fields(raw: bytes, wire_format: str = WIRE_LEGACY) -> list[str]:
     """按协议边界把 26 字节切成 9 段，便于肉眼核对。
 
     返回 [帧头, 长度, 类型, 波长, 距离, ADC(4B), byte10, 保留(14B), 校验]。
     分段显示比一整串 52 个十六进制字符好认得多 —— 字段错位一眼就能看出来。
     """
+    if wire_format == WIRE_PAIRED:
+        return [raw[0:2].hex().upper(), f"{raw[2]:02X}", f"{raw[3]:02X}",
+                f"{raw[4]:02X}", raw[5:9].hex().upper(), raw[9:13].hex().upper(),
+                raw[13:25].hex().upper(), f"{raw[25]:02X}"]
     return [raw[0:2].hex().upper(), f"{raw[2]:02X}", f"{raw[3]:02X}",
             f"{raw[4]:02X}", f"{raw[5]:02X}", raw[6:10].hex().upper(),
             f"{raw[10]:02X}", raw[11:FRAME_LEN - 1].hex().upper(),
             f"{raw[FRAME_LEN - 1]:02X}"]
 
 
-def format_frame(raw: bytes) -> str:
+def format_frame(raw: bytes, wire_format: str = WIRE_LEGACY) -> str:
     """分段后的一行十六进制。"""
-    return " ".join(split_fields(raw))
+    return " ".join(split_fields(raw, wire_format))
+
+
+def build_paired_frame(wavelength_nm: float, far_adc: int, near_adc: int,
+                       channel: int = 1) -> bytes:
+    """新版模拟/测试帧；严格限制通道，避免静默写错通道。"""
+    if channel not in CHANNELS_ALL:
+        raise ValueError("channel 必须是 1~4")
+    slot = 0 if wavelength_nm == 0 else CODE_BY_WAVELENGTH[wavelength_nm]
+    b = bytearray(FRAME_LEN)
+    b[:4] = HEADER + bytes((FRAME_LEN, FRAME_TYPE_DATA))
+    b[4] = (channel - 1) * SLOTS_PER_CHANNEL + slot
+    b[5:9] = int(far_adc).to_bytes(4, "big", signed=True)
+    b[9:13] = int(near_adc).to_bytes(4, "big", signed=True)
+    b[-1] = checksum(b)
+    return bytes(b)
 
 
 def build_cmd(run: bool, gear: int, channel: int = EXPECTED_CHANNEL) -> bytes:

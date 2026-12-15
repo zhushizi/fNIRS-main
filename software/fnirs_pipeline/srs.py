@@ -142,7 +142,7 @@ class SrsGeometry:
 class SrsResult:
     """单个时刻的反演结果与质量指标。"""
 
-    toi: float                              # 修正后的 TOI (%)
+    toi: float                              # 可输出的 TOI (%)。无物理解或校正后越界时为 NaN，诊断看 toi_raw
     toi_raw: float                          # 修正前
     mua: np.ndarray                         # 各波长反演的 μa (cm⁻¹)
     mueff: np.ndarray                       # 各波长的 μeff (cm⁻¹)
@@ -484,14 +484,28 @@ def compute_toi(intensities: np.ndarray, geom: SrsGeometry,
     thb = hb.thb
     if np.isfinite(thb) and not (THB_MIN_uM <= thb <= THB_MAX_uM):
         flags.append(f"tHb {thb:.1f} µM 越界（生理 {THB_MIN_uM:.0f}~{THB_MAX_uM:.0f}）")
-    if np.isfinite(hb.c_hbo) and (hb.c_hbo < 0 or hb.c_hbr < 0):
+    negative_hb = hb.c_hbo < 0 or hb.c_hbr < 0
+    if negative_hb:
         flags.append("解出的 HbO/HbR 有负值，模型与数据不符")
-    if np.isfinite(toi_raw) and not (0.0 <= toi_raw <= 100.0):
-        flags.append(f"TOI_raw {toi_raw:.1f}% 越界（物理上限 0~100）")
+    raw_ok = 0.0 <= toi_raw <= 100.0
+    if not raw_ok:
+        if np.isfinite(toi_raw):
+            flags.append(f"TOI_raw {toi_raw:.1f}% 越界（物理范围 0~100）")
+        else:
+            flags.append("TOI 无法求解，请检查净光强和光谱")
     if hb.dof > 0 and hb.resid_rms > SPECTRAL_RESIDUAL_MAX:
         flags.append(f"光谱残差 {hb.resid_rms:.4f} 超限（限 {SPECTRAL_RESIDUAL_MAX}）")
 
-    toi = geom.k * toi_raw + geom.b if np.isfinite(toi_raw) else np.nan
+    # 保留原始反演值和浓度用于排查。线性校正不能把无物理解变成可用值。
+    toi = np.nan
+    if raw_ok and not negative_hb and np.isfinite(thb) and thb > 0:
+        corrected = geom.k * toi_raw + geom.b
+        if 0.0 <= corrected <= 100.0:
+            toi = corrected
+        else:
+            flags.append(f"校正后 TOI 越界或非有限（{corrected:.1f}%），请检查 k/b")
+    elif raw_ok and not negative_hb:
+        flags.append("总血红蛋白浓度无效，无法计算 TOI")
     return SrsResult(toi=toi, toi_raw=toi_raw, mua=mua, mueff=mueff,
                      slope=slope, residual=resid, b_fitted=b_fit,
                      flags=flags, config_notes=notes,
@@ -720,6 +734,10 @@ class AucAccumulator:
                 self.seconds += dt
         self._t_prev = float(t)
         return self.value
+
+    def break_interval(self) -> None:
+        """缺测时中断积分。保留已累计的负荷和参考值，恢复首点只记时间。"""
+        self._t_prev = None
 
     def reset(self, ref_toi: float | None = None) -> None:
         """清零，并把参考点设为 `ref_toi`（None = 暂无参考点，不累计）。"""

@@ -40,7 +40,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 
-from srs_cal.protocol import (FRAME_LEN, FRAMES_PER_CYCLE,  # noqa: E402
+from srs_cal.protocol import (FRAME_LEN, frames_per_cycle,  # noqa: E402
                               Frame, FrameStream)
 
 MAGIC = "SRSRAW"
@@ -97,6 +97,7 @@ class RawArchive:
         self._t0 = 0.0                      # 当前文件的 t_host 起点
         self._opened_at = 0.0               # 当前文件的开启时刻（用于轮转）
         self.enabled = True
+        self._wire_format = None
 
     # -- 文件管理 ----------------------------------------------------------
     def _header(self) -> bytes:
@@ -110,9 +111,10 @@ class RawArchive:
             "frame_len": FRAME_LEN,
             # **单个通道**一周期的帧数。多通道同采时串口上一周期是它的
             # 通道数倍 —— 读归档时别拿这个数去除总帧数。
-            "frames_per_cycle": FRAMES_PER_CYCLE,
+            "frames_per_cycle": frames_per_cycle(1, self._wire_format or "legacy"),
             "note": "t_rel = float64 小端，相对 t0_perf 的秒数；其后 raw 帧字节",
             **self.meta,
+            "wire_format": self._wire_format or "legacy",
         }
         return (json.dumps(h, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -168,6 +170,15 @@ class RawArchive:
         if not self.enabled or not frames:
             return 0
         try:
+            frames = [f for f in frames if f.raw_primary]
+            if not frames:
+                return 0
+            version = frames[0].wire_format
+            if any(f.wire_format != version for f in frames):
+                raise ValueError("同一批归档不能混合新旧协议")
+            if self._wire_format is not None and version != self._wire_format:
+                self._close_fh()
+            self._wire_format = version
             t_first = float(frames[0].t_host)
             if self._fh is None:
                 self._open(t_first)
@@ -231,12 +242,17 @@ def read_header(path: Path | str) -> dict:
     return h
 
 
-def read_records(path: Path | str):
-    """逐条产出 (t_rel, raw_bytes)。末尾不完整的记录自动丢弃。"""
+def read_records(path: Path | str, *, last: int | None = None):
+    """逐条产出 (t_rel, raw_bytes)。可选取最后 last 条完整记录。"""
     p = Path(path)
     with p.open("rb") as fh:
         fh.readline()                        # 跳过头
         rec_len = REC_LEN
+        if last is not None:
+            start = fh.tell()
+            end = fh.seek(0, 2)
+            count = (end - start) // rec_len
+            fh.seek(start + max(0, count - max(last, 0)) * rec_len)
         while True:
             blk = fh.read(rec_len)
             if len(blk) < rec_len:           # 截断（掉电/拔盘）→ 到此为止
@@ -262,7 +278,7 @@ def replay(path: Path | str, channel: int | None = None) -> list[Frame]:
     """
     h = read_header(path)
     t0 = float(h.get("t0_perf", 0.0))
-    st = FrameStream()
+    st = FrameStream(wire_format=h.get("wire_format", "legacy"))
     out: list[Frame] = []
     for t_rel, raw in read_records(path):
         out.extend(st.feed(raw, t_host=t0 + t_rel))

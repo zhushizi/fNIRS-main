@@ -5,7 +5,8 @@
     python -m srs_cal.acquire --simulate     # 无硬件，用正演模型造数据排练
     python -m srs_cal.acquire --channel 2    # 指定采集通道（默认 1）
 
-采集逻辑：点某块的按钮 → 连续收 N 帧（默认 200，约 20 个扫描周期）→
+采集逻辑：点某块的按钮 → 收 N 个探测器档均值（默认 200，约 20 个扫描周期）→
+新版每档100帧合成远近各一个值，旧协议模拟器仍直接用单帧值。
 对每个「波长 × 距离」组合取均值、标准差、帧数。同一块可以反复采多次
 （"take"），用来评估**重贴合变异** —— 这一项在实际中往往比块间差异更大，
 而体模块本身的 holdout 完全测不到它。
@@ -32,13 +33,15 @@ sys.path.insert(0, str(_HERE.parent))
 
 from srs_cal import hardware as hw           # noqa: E402
 from srs_cal import phantom                  # noqa: E402
-from srs_cal.robust import aggregate         # noqa: E402
+from srs_cal.robust import (BURST_DESCRIPTION, BURST_METHOD, BURST_SKIP, BurstAggregator,
+                            aggregate)  # noqa: E402
+from srs_cal.quality import ADC_FULL_SCALE  # noqa: E402
 from srs_cal.protocol import (                # noqa: E402
     BRIGHTNESS_MAX, BRIGHTNESS_MIN, CHANNEL_MAX, CHANNEL_MIN,
     CMD_START_CH2, CMD_STOP_CH1, DISTANCE_BY_CODE, EXPECTED_CHANNEL,
     BRIGHTNESS_DEFAULT, WAVELENGTH_BY_CODE, Frame, FrameStream,
     CMD_START, build_brightness, build_cmd, build_frame, format_frame,
-    frames_per_cycle)
+    frames_per_cycle, DEFAULT_BAUD, SAMPLES_PER_SLOT, WIRE_PAIRED)
 
 WLS = [WAVELENGTH_BY_CODE[c] for c in sorted(WAVELENGTH_BY_CODE)]     # 670..950
 RHOS = [DISTANCE_BY_CODE[c] for c in sorted(DISTANCE_BY_CODE)]        # 3.0, 4.0
@@ -92,7 +95,6 @@ MIN_NET_COUNTS = 2000
 #
 # 注：A2 + 950nm + 3cm + 150档 是整个 12 块 × 5 波长 × 2 距离矩阵里最亮的
 #     一格（峰值 2,883,734 = 满量程的 34%），所以 150 档对 12 块都安全。
-ADC_FULL_SCALE = 8_388_607          # 实测削顶值，24 位有符号
 SAT_WARN = int(ADC_FULL_SCALE * 0.9)
 # 启动时自动连这个口、并下发这个档位。acquire 和 online 共用这两个常量
 # （online 从这里 import），避免两处定义各改各的、悄悄跑偏。
@@ -156,7 +158,7 @@ BRIGHTNESS_ADJUSTABLE = True
 BRIGHTNESS_SETTLE_MS = 400
 # 逐帧值内嵌进 xlsx 的行数上限；超过则写同名 _逐帧.csv。
 RAW_SHEET_MAX = 200_000
-BAUDRATES = ["115200", "921600", "460800", "256000", "230400", "57600", "38400", "9600"]
+BAUDRATES = [str(DEFAULT_BAUD), "115200", "921600", "256000", "230400", "57600", "38400", "9600"]
 
 
 # 档位一律按**十进制**显示和记录（厂家口径「150 个档位」，用户也这么想）。
@@ -200,7 +202,7 @@ class Take:
     # 暗时隙读数（距离 -> 本次采集的全部暗值）。信号已在采集时逐周期扣过暗，
     # 这里留档是为了能事后看暗电平自身漂了多少 —— 它是链路健康度指标。
     dark: dict = field(default_factory=dict)
-    # 本次采集的**全部帧，按到达顺序**：
+    # 按到达顺序保存档均值（旧协议为单帧）：
     #     (波长nm, 距离cm, ADC原始, ADC扣暗后)
     # 暗时隙行的「扣暗后」为 None —— 它自己就是被减的那个数。
     #
@@ -215,8 +217,10 @@ class Take:
     #      间歇慢振荡（峰峰 1.1e7），而它在均值/标准差里看不出来。
     #   ② 判据将来会改（标准误的定义已经改过一次）。只存均值的话，
     #      改了判据就得重新上机采，而不是重算。
-    #   ③ 做噪声频谱（50Hz 工频 / 1/f 漂移 / 平坦本底）必须有逐帧值。
+    #   ③ 新协议要分析档内工频或重做档内滤波，需另用原始串口归档。
     frames: list = field(default_factory=list)
+    clipped_count: int = 0
+    clipped_after_skip: int = 0
 
     def complete(self) -> bool:
         return all((w, r) in self.mean for w in WLS for r in RHOS)
@@ -354,7 +358,7 @@ class SerialWorker(QtCore.QThread):
         super().__init__()
         self.port, self.baud = port, baud
         self._run = True
-        self.stream = FrameStream()
+        self.stream = FrameStream(wire_format="paired")
         self._pending: list[bytes] = []
         self._lock = QtCore.QMutex()
 
@@ -518,18 +522,20 @@ class MainWindow(QtWidgets.QWidget):
         self.worker: QtCore.QThread | None = None
         self.takes: list[Take] = []
         self.capturing: str | None = None
-        self.buffer: dict[tuple[float, float], list[int]] = {}
-        self.order_buffer: list[tuple[float, float, int]] = []
+        self.buffer: dict[tuple[float, float], list[float]] = {}
+        self.order_buffer: list[tuple[float, float, float, float | None]] = []
         # 暗时隙：cycle_dark 是「本周期的暗」，随每个周期刷新；
         # dark_buffer 把全部暗读数留下来，用于事后看暗电平自己漂多少。
-        self.dark_buffer: dict[float, list[int]] = {}
-        self.cycle_dark: dict[float, int] = {}
+        self.dark_buffer: dict[float, list[float]] = {}
+        self.cycle_dark: dict[float, float] = {}
         self.n_no_dark = 0
         self.n_captured = 0
         self.target_frames = DEFAULT_FRAMES
-        self.latest: dict[tuple[float, float], int] = {}
+        self.latest: dict[tuple[float, float], float] = {}
         # 实时显示用的「本周期暗」，与采集缓冲独立 —— 空闲时也要更新
-        self.live_dark: dict[float, int] = {}
+        self.live_dark: dict[float, float] = {}
+        self._dark_cycle: dict[float, int] = {}
+        self._recent_slots = deque(maxlen=DARK_STAT_FRAMES)
         # 最后一次**成功下发**的档位。None = 从未发过，设备停在上电默认档。
         self._gear_sent: int | None = None
         # 通道同理。另外三个计数器用于**以回传为准**的校验（见 on_frames）。
@@ -539,6 +545,8 @@ class MainWindow(QtWidgets.QWidget):
         self._chan_seen: set = set()
         self._frames_seen = 0
         self.raw_buf: deque = deque(maxlen=RAW_BUFFER)   # (序号, 相对秒, Frame)
+        self._raw_seq = 0
+        self._burst = BurstAggregator()
         self._t0 = time.perf_counter()
         self._raw_win = None
         self._plot_win = None
@@ -566,7 +574,7 @@ class MainWindow(QtWidgets.QWidget):
         self.spn_frames.setRange(10, 20000); self.spn_frames.setValue(DEFAULT_FRAMES)
         # ⚠️ 这个数是**总帧数**，会被 5 波长 × 2 距离 = 10 个组合平分。
         #    判据看的是【每组合】帧数，所以后缀动态显示换算结果，免得看岔。
-        self.spn_frames.setSuffix(" 帧总计")
+        self.spn_frames.setSuffix(" 帧总计" if self.simulate else " 个档均值总计")
         self.lbl_percombo = QtWidgets.QLabel()
         self.lbl_percombo.setStyleSheet("color:#b8860b;font-weight:bold")
         self.spn_frames.valueChanged.connect(self._sync_frame_hint)
@@ -575,19 +583,18 @@ class MainWindow(QtWidgets.QWidget):
         # 16 进制只是帧里那个字节的写法，放在旁边的 lbl_gearhex 上对照即可。
         self.spn_bright = QtWidgets.QSpinBox()
         self.spn_bright.setRange(BRIGHTNESS_MIN, BRIGHTNESS_MAX)
-        self.spn_bright.setValue(BRIGHTNESS_DEFAULT)
+        self.spn_bright.setValue(DEFAULT_GEAR)
         self.spn_bright.setSuffix(f"/{BRIGHTNESS_MAX}")
         self.lbl_gearhex = QtWidgets.QLabel()
         self.lbl_gearhex.setStyleSheet(
             "color:#2a78d6;font-family:Consolas,monospace")
         self.spn_bright.valueChanged.connect(
             lambda v: self.lbl_gearhex.setText(f"= 0x{v:02X}"))
-        self.lbl_gearhex.setText(f"= 0x{BRIGHTNESS_DEFAULT:02X}")
+        self.lbl_gearhex.setText(f"= 0x{DEFAULT_GEAR:02X}")
         self.spn_bright.setEnabled(BRIGHTNESS_ADJUSTABLE)
         self.spn_bright.setToolTip(
             f"光源档位 0~{BRIGHTNESS_MAX} 共 {BRIGHTNESS_MAX + 1} 档，"
-            f"上电默认 {BRIGHTNESS_DEFAULT}（= 上限的 "
-            f"{BRIGHTNESS_DEFAULT / BRIGHTNESS_MAX * 100:.0f}%）。\n"
+            f"采集软件默认 {DEFAULT_GEAR}，设备上电默认 {BRIGHTNESS_DEFAULT}。\n"
             "改动立即下发指令帧 55 AA 1A 01 01 <档位> <通道> …\n\n"
             "对 SRS 是安全的：光强整体乘一个因子时两个探测器同步变，空间斜率不变，\n"
             "所以不同体模块可以用不同档位迁就动态范围。同一块采集期间不要改。\n"
@@ -615,10 +622,10 @@ class MainWindow(QtWidgets.QWidget):
         self.cmb_chan.setToolTip(
             f"采集通道 {CHANNEL_MIN}~{CHANNEL_MAX}，写进指令帧 byte6。\n"
             "改动立即下发 55 AA 1A 01 01 <档位> <通道> …\n\n"
-            "⚠️ 以**回传**为准：只有数据帧 byte10 与此处相符的帧才会进缓冲，\n"
+            "⚠️ 以回传通道为准：只有解析出的通道与此处相符才会进缓冲，\n"
             "   不符的当场丢弃并在下方报出来。\n\n"
-            "通道是**累加**的（厂家文档「累加依次」+ 2026-10-29 实测）：\n"
-            "   开了 2 号之后 1 号仍在发，设备把帧率翻倍。\n"
+            "目前硬件只有通道1，通道2~4为后续预留：\n"
+            "   新协议每6个档码对应一个通道，总物理帧率250Hz。\n"
             "   采集只收这里选中的那一个 —— 标定本来就是一次标一套探头。\n"
             "   要真正关掉某个通道，用右边的开关复选框。\n\n"
             "⚠️ 换通道 = 换一整套光学器件，G(λ) 不迁移。\n"
@@ -644,7 +651,7 @@ class MainWindow(QtWidgets.QWidget):
             cb.setChecked(c == EXPECTED_CHANNEL)
             cb.toggled.connect(lambda on, ch=c: self._on_chan_toggle(ch, on))
             self.chk_ch[c] = cb
-            self._gear_by_ch[c] = BRIGHTNESS_DEFAULT
+            self._gear_by_ch[c] = DEFAULT_GEAR
         self.chk_print = QtWidgets.QCheckBox("终端打印")
         self.chk_print.setChecked(PRINT_FRAMES_DEFAULT)
         self.chk_print.setToolTip(
@@ -687,7 +694,7 @@ class MainWindow(QtWidgets.QWidget):
         # 两组列：原始值 和 扣暗后。
         # 暗电平占原始读数 90%+，只看原始值时五个波长全挤在 85~95 万，
         # 看不出信号强弱、也判断不了该调哪个档位 —— 扣暗那两列才是能用的。
-        gb_live = QtWidgets.QGroupBox("实时 ADC")
+        gb_live = QtWidgets.QGroupBox("实时 ADC" if self.simulate else "实时 ADC（档均值）")
         gl = QtWidgets.QGridLayout(gb_live)
         gl.addWidget(QtWidgets.QLabel("<b>波长</b>"), 0, 0)
         for j, r in enumerate(RHOS):
@@ -878,11 +885,11 @@ class MainWindow(QtWidgets.QWidget):
             self.lbl_link.setText(f"未发现 {port}，请手动选口")
             return
         self.cmb_port.setCurrentIndex(self.cmb_port.findData(port))
+        # 连接时会立即发送当前档位，先应用 --gear，避免先发默认光强。
+        with QtCore.QSignalBlocker(self.spn_bright):
+            self.spn_bright.setValue(getattr(self, "auto_gear", DEFAULT_GEAR))
+        self.lbl_gearhex.setText(f"= 0x{self.spn_bright.value():02X}")
         self.toggle_conn()
-        if self.worker is None:                 # 开口失败，on_failed 已提示
-            return
-        self.spn_bright.setValue(getattr(self, "auto_gear", DEFAULT_GEAR))
-        self._bright_timer.start()              # 走既有防抖通道下发
 
     def toggle_conn(self) -> None:
         if self.worker is not None:
@@ -944,6 +951,9 @@ class MainWindow(QtWidgets.QWidget):
         self._chan_seen = set()
         self.latest = {}
         self.live_dark = {}
+        self._dark_cycle.clear()
+        self._recent_slots.clear()
+        self._burst = BurstAggregator()
         for lb in self.live_lbl.values():
             lb.setText("—")
             lb.setStyleSheet("font-family:Consolas,monospace;font-size:12px;"
@@ -1091,7 +1101,7 @@ class MainWindow(QtWidgets.QWidget):
         if self.capturing is not None:
             _revert(f"✗ 采集进行中，通道 {ch} 的开关未下发。请等本次采完。")
             return
-        g = self._gear_by_ch.get(ch, BRIGHTNESS_DEFAULT) if on else 0x00
+        g = self._gear_by_ch.get(ch, DEFAULT_GEAR) if on else 0x00
         if not self._send_cmd(build_cmd(on, g, ch), g, ch,
                               f"通道 {ch} {'启动' if on else '停止'}"):
             _revert(f"✗ 通道 {ch} 的开关没发出去。")
@@ -1142,7 +1152,8 @@ class MainWindow(QtWidgets.QWidget):
         n = getattr(self, "_frames_seen", 0)
         if t <= 0 or n <= 0:
             return float("nan")
-        return n / t / frames_per_cycle(self._n_active())
+        version = getattr(getattr(self.worker, "stream", None), "wire_format", "legacy")
+        return n / t / frames_per_cycle(self._n_active(), version)
 
     def _tick_rate(self) -> None:
         if self.worker is None:
@@ -1155,8 +1166,9 @@ class MainWindow(QtWidgets.QWidget):
             extra = f"  <span style='color:#c33'>丢弃 {st.n_dropped}B / 校验错 " \
                     f"{st.n_bad_checksum}</span>"
         na = self._n_active()
+        version = getattr(st, "wire_format", "legacy")
         self.lbl_link.setText(
-            f"{fps} 帧/s（{fps/frames_per_cycle(na):.2f} 周期/s"
+            f"{fps} 帧/s（{fps/frames_per_cycle(na, version):.2f} 周期/s"
             + (f"，{na} 通道" if na > 1 else "") + f"）{extra}")
         self._tick_darkstat()
         self._refresh_chan_label()
@@ -1168,12 +1180,10 @@ class MainWindow(QtWidgets.QWidget):
         第三项最关键：暗自身的 std 决定扣暗能扣多准，实测 474~588 是
         白噪声地板；明显更大就是链路在漂，这时候采的数据不能用。
         """
-        recent = [f for _s, _t, f in list(self.raw_buf)[-DARK_STAT_FRAMES:]
-                  if f.is_dark]
+        recent = [f for f in self._recent_slots if f.is_dark]
         if not recent:
             self.lbl_darkstat.setText(
-                "暗时隙：<b style='color:#c33'>没收到</b> —— "
-                "旧固件？本软件按每周期一帧 LED 全灭（波长码 0x00）解析")
+                "等待完整灭灯档（LED 全灭）")
             return
         parts = []
         worst_ok = True
@@ -1184,6 +1194,9 @@ class MainWindow(QtWidgets.QWidget):
             sd = float(v.std(ddof=1))
             worst_ok &= sd <= DARK_SD_WARN
             parts.append(f"{rho:.0f}cm {v.mean():>9,.0f} ±{sd:>5,.0f}")
+        if len(parts) < len(RHOS):
+            self.lbl_darkstat.setText("等待至少两轮完整灭灯档")
+            return
         self.lbl_darkstat.setText(
             "暗时隙　" + "　｜　".join(parts)
             + ("　✓ 稳" if worst_ok else
@@ -1195,15 +1208,16 @@ class MainWindow(QtWidgets.QWidget):
         now = time.perf_counter() - self._t0
         do_print = self.chk_print.isChecked()
         for f in frames:
-            self._frames_seen += 1
-            self.raw_buf.append((self._frames_seen, now, f))
+            self._frames_seen += int(f.raw_primary)
+            self._raw_seq += 1
+            self.raw_buf.append((self._raw_seq, now, f))
             if do_print:
                 # 一个值一行，行尾附完整 26 字节（按协议字段分段）。
                 # ADC 是有符号 int32，负值在遮光时是正常的。
                 print(f"{self._frames_seen:>8d} | {f.wavelength_nm:>4.0f}nm |"
                       f" {f.distance_cm:.0f}cm | ADC={f.adc:>12,d} |"
                       f" {'OK ' if _crc_ok(f) else '校验错'} |"
-                      f" {format_frame(f.raw)}", flush=True)
+                      f" {format_frame(f.raw, f.wire_format)}", flush=True)
             # 通道校验：**以回传为准**（数据帧 byte10），不认我们下发了什么。
             #
             # 2026-10-28 实测：下发通道 2，292 帧回来 byte10 全是 01，
@@ -1215,16 +1229,27 @@ class MainWindow(QtWidgets.QWidget):
             # 所以「原始帧…」窗口里仍能看到设备到底发了什么。
             self._chan_seen.add(f.channel)
             if f.channel != self.channel():
-                self._n_chan_bad += 1
+                self._n_chan_bad += int(f.raw_primary)
                 continue
-            self._n_chan_ok += 1
+            self._n_chan_ok += int(f.raw_primary)
+            # 上面的 raw_buf、打印和链路计数保留物理帧。表格与入库共享同一档值。
+            samples = self._burst.feed(f)
+            if not samples:
+                continue
+            f = samples[0]
+            self._recent_slots.append(f)
             self.latest[f.key] = f.adc
-            self.live_lbl[f.key].setText(f"{f.adc:,}")
+            self.live_lbl[f.key].setText(f"{f.adc:,.0f}")
             # 实时扣暗显示 —— 与采集用的是同一个「本周期的暗」。
             # 这一路独立于 capturing，空闲时也要能看，否则没法判断该调哪个档位。
             if f.is_dark:
                 self.live_dark[f.distance_cm] = f.adc
+                self._dark_cycle[f.distance_cm] = f.cycle_id
             else:
+                if f.wire_format == WIRE_PAIRED and self._dark_cycle.get(f.distance_cm) != f.cycle_id:
+                    # 新一轮的灭灯档可能因丢帧被拒绝，不能沿用上一轮的暗。
+                    self.live_dark.pop(f.distance_cm, None)
+                    self.cycle_dark.pop(f.distance_cm, None)
                 d = self.live_dark.get(f.distance_cm)
                 lb = self.live_net.get(f.key)
                 if lb is not None:
@@ -1234,9 +1259,9 @@ class MainWindow(QtWidgets.QWidget):
                                          + ";color:#999")
                     else:
                         net = f.adc - d
-                        lb.setText(f"{net:,}")
+                        lb.setText(f"{net:,.0f}")
                         # 信号太弱或饱和一眼可见
-                        col = ("#c33" if net < MIN_NET_COUNTS
+                        col = ("#c33" if net < MIN_NET_COUNTS or f.clipped_after_skip
                                else ("#d9a521" if f.adc > SAT_WARN else "#111"))
                         lb.setStyleSheet(
                             "font-family:Consolas,monospace;font-size:14px;"
@@ -1262,11 +1287,11 @@ class MainWindow(QtWidgets.QWidget):
                 self.n_captured += 1
                 if self.n_captured >= self.target_frames:
                     self._finish_capture()
-                    break
         if self.capturing is not None:
             self.bar.setValue(int(100 * self.n_captured / self.target_frames))
             self.bar.setFormat(f"采集 {self.capturing} … "
-                               f"{self.n_captured}/{self.target_frames} 帧")
+                               f"{self.n_captured}/{self.target_frames} "
+                               + ("帧" if self.simulate else "个档均值"))
 
     def start_capture(self, block: str) -> None:
         if self.worker is None:
@@ -1291,6 +1316,7 @@ class MainWindow(QtWidgets.QWidget):
             self.worker.set_block(block)
             QtCore.QThread.msleep(250)          # 让模拟器切到该块
         self.capturing = block
+        self._burst = BurstAggregator()
         self.buffer = {}
         self.order_buffer = []
         self.dark_buffer = {}
@@ -1335,6 +1361,8 @@ class MainWindow(QtWidgets.QWidget):
             tk.count[k] = ag.n_used
             tk.rejected[k] = ag.n_rejected
         tk.frames = list(self.order_buffer)
+        tk.clipped_count = self._burst.n_clipped
+        tk.clipped_after_skip = self._burst.n_clipped_after_skip
         # ⚠️ 不完整的采集**照样留下**。缺组合恰恰最需要原始帧来查原因
         #    （哪颗 LED 没亮？帧率够不够？），扔掉它就等于扔掉证据。
         #    标定时由「汇总」表把不完整的 take 排除在外，不会污染 G(λ)。
@@ -1358,7 +1386,13 @@ class MainWindow(QtWidgets.QWidget):
         不写出来必然看岔。
         """
         per = self.spn_frames.value() // FRAMES_PER_CYCLE
-        self.lbl_percombo.setText(f"= 每组合 {per} 帧")
+        if not self.simulate:
+            per = self.spn_frames.value() // (len(WLS) * len(RHOS))
+            self.lbl_percombo.setText(
+                f"≈ 每组合 {per} 个档均值（取后{SAMPLES_PER_SLOT - BURST_SKIP}帧，不含暗）")
+            self.lbl_percombo.setToolTip(BURST_DESCRIPTION)
+        else:
+            self.lbl_percombo.setText(f"= 每组合 {per} 帧（旧协议模拟）")
 
     def _banner(self, text: str, *, ok: bool) -> None:
         """非阻塞的判定提示。替代模态框 —— 见 _add_row 的注释。"""
@@ -1421,6 +1455,8 @@ class MainWindow(QtWidgets.QWidget):
             verdict, color = "可用（噪声与插值地板相当）", "#b8860b"
         else:
             verdict, color = "合格", "#1a8"
+        if tk.clipped_after_skip:
+            verdict, color = f"取样段 ADC 削顶 {tk.clipped_after_skip} 次，建议重采", "#c33"
         r = self.table.rowCount(); self.table.insertRow(r)
         vals = [tk.block, str(tk.index), tk.timestamp, str(n),
                 f"{rsd*100:.2f}%", f"{sem*100:.3f}%", f"{wr:.2f}", verdict]
@@ -1433,7 +1469,9 @@ class MainWindow(QtWidgets.QWidget):
         # 判定用横幅，不用 QMessageBox。暗块本来就大概率不合格，
         # 每块弹一次模态框会把流程打断得没法做；而且模态框会阻塞事件循环，
         # 采集线程还在往里灌帧，无人点确定时整个界面就停在那儿。
-        if tk.block in INVIVO_CODES:
+        if tk.clipped_after_skip:
+            self._banner(f"✗ {tk.block} {verdict}。请检查灭灯值与光强。数据已保留。", ok=False)
+        elif tk.block in INVIVO_CODES:
             w4, acdc, bpm, prom, cyc = getattr(
                 self, "_arm_note", (float("nan"),) * 5)
             if verdict.startswith("✓"):
@@ -1684,7 +1722,8 @@ def write_workbook(path: Path, takes: list[Take], *, simulate: bool = False) -> 
         ("参考通道（不反演）", "/".join(f"{w:.0f}" for w in hw.WL_REFERENCE_ONLY_NM)
             + "  —— 组织侧水吸收占 ~40%"),
         ("源探距离 cm", "/".join(f"{r:.1f}" for r in RHOS)),
-        ("扫描周期", f"(1 暗 + {len(WLS)} 波长) × {len(RHOS)} 距离 "
+        ("扫描周期", f"每通道 6 档 × {SAMPLES_PER_SLOT} 帧，远近同帧" if not simulate else
+                     f"(1 暗 + {len(WLS)} 波长) × {len(RHOS)} 距离 "
                      f"= {FRAMES_PER_CYCLE} 帧，暗时隙排在最前"),
         ("暗电平处理", "**逐周期就近扣暗** —— 每个信号帧减去同一周期的暗时隙。"
                        "「明细」「汇总」「逐帧」里的信号值都已扣暗；"
@@ -1696,7 +1735,9 @@ def write_workbook(path: Path, takes: list[Take], *, simulate: bool = False) -> 
                  + f"　可调 0~{BRIGHTNESS_MAX}（厂家称 {BRIGHTNESS_MAX} 档，"
                    f"故 0 可能是关闭，待确认），上电默认 {BRIGHTNESS_DEFAULT}"
                  + ("" if BRIGHTNESS_ADJUSTABLE else "　当前固件不可调")),
-        ("数据帧", "55 AA | 1A | 02 | 波长(00=暗时隙, 01~05=670/770/810/850/950) "
+        ("数据帧", "55 AA | 1A | 02 | 通道档码 | 4cm、3cm（各4字节大端有符号）"
+                   " | 12B 保留 | 校验=sum(b[2:25])&0xFF" if not simulate else
+                   "55 AA | 1A | 02 | 波长(00=暗时隙, 01~05=670/770/810/850/950) "
                    "| 距离 | ADC(大端有符号 int32) | 通道 | 14B 保留 "
                    "| 校验=sum(b[2:25])&0xFF"),
         ("指令帧", "55 AA | 1A | 01 | 启停(00停/01启) | 强度 | 通道 | 填充 | 校验　"
@@ -1705,13 +1746,20 @@ def write_workbook(path: Path, takes: list[Take], *, simulate: bool = False) -> 
         ("采集通道", "本次使用 "
                  + "/".join(str(c) for c in sorted({_chan(t) for t in takes},
                                                    key=_gear_key))
-                 + "　每一帧都按数据帧 byte10 校验过，不符的已丢弃未入库。"
+                 + "　每一帧都按解析出的回传通道校验过，不符的已丢弃未入库。"
                    "⚠️ 换通道 = 换一整套光学器件，G(λ) 不迁移；"
                    "「汇总」表通道列出现 \"1/2\" 即为混采，不可用于标定"),
         ("协议来源", "厂家 jhw-adc.py 参考实现 + 2026-10-10 答复 + "
                      "厂家通讯协议文档（指令帧数据位 0/1/2 = 启停/强度/通道）"),
         ("数据来源", "⚠️ 模拟器生成，非真实测量" if simulate else "真机串口采集"),
-        ("逐帧值", raw_note + "　两列：adc_raw = 原始读数，"
+        ("burst_method", "legacy" if simulate else BURST_METHOD),
+        ("ADC削顶次数（整档/取样段）", "，".join(
+            f"{t.block}#{t.index} {t.clipped_count}/{t.clipped_after_skip}"
+            for t in takes if t.clipped_count) or "无"),
+        ("采样口径", "旧协议：每行一个探测器读数" if simulate else
+         f"新协议：460800 baud，250物理帧/s。每档100帧，含灭灯档。{BURST_DESCRIPTION}。"
+         "本表逐帧页及帧数统计对应档均值，不是100帧中的单帧；暗档不计采集目标。"),
+        ("逐帧值", raw_note + "　两列：adc_raw = 扣暗前读数（新协议为档内处理后的均值），"
                   "adc_net = 扣掉同周期暗时隙后的值（标定用的是这一列）；"
                   "波长 0 的行是暗时隙，没有 adc_net"),
         ("不完整的 take", f"{sum(1 for t in takes if not t.complete())} 次"

@@ -90,10 +90,10 @@ class RawFrameViewer(QtWidgets.QDialog):
             "<span style='color:#888'>55AA</span> 帧头 ｜ "
             "<span style='color:#888'>1A</span> 长度 ｜ "
             "<span style='color:#888'>02</span> 类型 ｜ "
-            "<b style='color:#2a78d6'>波长</b> 01~05 = 670/770/810/850/950 ｜ "
-            "<b style='color:#1baf7a'>距离</b> 01=3cm 02=4cm ｜ "
-            "<b style='color:#eb6834'>ADC</b> 大端 uint32 ｜ "
-            "<b>通</b> 通道 ｜ 保留 14B ｜ "
+            "<b style='color:#2a78d6'>档码</b> 每6个一通道：灭灯/670/770/810/850/950 ｜ "
+            "<b style='color:#1baf7a'>两路ADC</b> 先远端4cm、后近端3cm ｜ "
+            "<b style='color:#eb6834'>ADC</b> 大端 int32 ｜ "
+            "保留 12B；每物理帧在表中展开为两行 ｜ "
             "<b>校验</b> = sum(b[2:25]) &amp; 0xFF")
         lg.setWordWrap(True)
         lg.setStyleSheet("background:#f6f6f4;padding:7px;border:1px solid #e3e2dd")
@@ -154,7 +154,7 @@ class RawFrameViewer(QtWidgets.QDialog):
                 #    异常帧会让「只看异常」刷满正常数据，真异常就看不见了。
                 #    通道号单独在表里成列显示，不进异常判据。
                 bad = (checksum(f.raw) != f.raw[FRAME_LEN - 1]
-                       or any(f.raw[11:25])
+                       or any(f.raw[13 if f.wire_format == "paired" else 11:25])
                        or f.channel < CHANNEL_MIN or f.channel > CHANNEL_MAX)
                 if not bad:
                     continue
@@ -172,15 +172,16 @@ class RawFrameViewer(QtWidgets.QDialog):
         for r, (seq, t, f) in enumerate(rows):
             raw = f.raw
             ok = checksum(raw) == raw[FRAME_LEN - 1]
-            resv_zero = not any(raw[11:25])
-            seg = split_fields(raw)
+            paired = f.wire_format == "paired"
+            resv_zero = not any(raw[13 if paired else 11:25])
+            seg = split_fields(raw, f.wire_format)
+            adc_hex = (raw[5:9] if f.distance_cm == 4.0 else raw[9:13]).hex().upper() if paired else seg[5]
             cells = [
                 str(seq), f"{t:8.3f}", f"{f.wavelength_nm:.0f}",
-                f"{f.distance_cm:.0f}", seg[5], f"{f.adc:,}", f"{f.channel}",
-                ("OK " if ok else "错 ") + seg[8],
+                f"{f.distance_cm:.0f}", adc_hex, f"{f.adc:,}", f"{f.channel}",
+                ("OK " if ok else "错 ") + seg[-1],
                 "全零" if resv_zero else "非零!",
-                f"{seg[0]} {seg[1]} {seg[2]} {seg[3]} {seg[4]} {seg[5]} "
-                f"{seg[6]} {seg[7]} {seg[8]}",
+                " ".join(seg),
             ]
             for c, txt in enumerate(cells):
                 it = QtWidgets.QTableWidgetItem(txt)
