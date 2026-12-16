@@ -1,4 +1,9 @@
-# fNIRS Dual-Detector Five-Wavelength Software
+# fNIRS software
+
+For the **3 cm / 4 cm SRS device**, see the [desktop quick start](../README.md), [serial protocol](srs_cal/protocol.py) and [Android integration guide](android/README_安卓接入.md).
+The sections below cover the **3 cm / 1 cm Android TCP bridge**.
+
+## Android TCP bridge
 
 This directory contains the host-side software for the **dual-detector, five-wavelength** fNIRS workflow.
 It targets the **26-byte framed serial protocol** carried over an **Android TCP bridge**, and assumes two

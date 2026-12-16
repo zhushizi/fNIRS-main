@@ -1,0 +1,14 @@
+# Desktop SRS on Python 3.9 (fnris). Direct dependencies only.
+# Run from software/ in a separate environment: python -m pip install -r requirements-srs.txt
+numpy==2.0.2
+scipy==1.13.1
+PyQt5==5.15.11
+pyqtgraph==0.13.7
+pyserial==3.5
+openpyxl==3.1.5
+
+# selftest also imports the TCP pipeline to check compatibility.
+pandas==2.3.3
+tabulate==0.9.0
+
+# Optional for run_srs_v1 --fig and standalone plots: matplotlib==3.9.4

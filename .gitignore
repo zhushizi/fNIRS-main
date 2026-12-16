@@ -15,7 +15,6 @@ __Previews
 *.log
 *.htm
 *.$$$
-*.DS_Store
 *.OutJob
 *.BomDoc
 Project\ Outputs
@@ -32,8 +31,11 @@ exports/*
 *.bin
 *makefile
 
-#DS_Store
+# Local caches and macOS metadata
 *.DS_Store
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Object files
 *.o
@@ -87,10 +89,12 @@ __pycache__/
 
 # Decoder runtime logs (online_android.logging_utils)
 software/online_android/logs/
-# SRS 原始归档（二进制，约 18 MB/小时，不进版本库）
+# SRS 原始归档和事件记录保存在本机
 software/srs_cal/原始归档/
 *.srsraw
 
 # Claude Code 本机配置（变更记录目录要提交，这个不提交）
 .claude/settings.local.json
+
+# Generated Android delivery bundle
 software/dist/
