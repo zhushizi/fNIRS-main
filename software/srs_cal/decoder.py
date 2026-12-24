@@ -38,7 +38,7 @@ from srs_cal import calibration_const as CAL
 from srs_cal import hardware as hw
 from srs_cal.chpipe import ChannelPipeline, TimeBase
 from srs_cal.protocol import (CHANNEL_MAX, CHANNEL_MIN, FrameStream,
-                              build_cmd, frames_per_cycle)
+                              DEFAULT_WIRE_FORMAT, build_cmd)
 
 # 一次 feed_bytes 最多吐多少个点。
 #
@@ -113,12 +113,12 @@ class Decoder:
         for pt in d.feed_bytes(chunk):      # chunk = 串口原始字节
             ...                             # pt 是一次反演的结果
 
-    通道**从回传解析**（新版 byte4 // 6 + 1），不按下发推断 —— 下发了不等于
+    通道**从回传解析**（当前协议由 byte4 直接给出组号），不按下发推断 —— 下发了不等于
     设备开了（2026-10-28 实测：下发通道 2，292 帧回来全是 01）。
     """
 
     def __init__(self, *, need: int = 20, geom=None, clock=None,
-                 wire_format: str = "paired") -> None:
+                 wire_format: str = DEFAULT_WIRE_FORMAT) -> None:
         wl = np.asarray(CAL.WAVELENGTHS_NM, dtype=float)
         self._wl = wl
         self._rho = np.asarray(CAL.RHO_CM, dtype=float)
@@ -297,7 +297,7 @@ class Decoder:
                 "cycles_by_channel": {c: st.cycles_of(c)
                                       for c in sorted(self._pipes)},
                 "n_active": st.n_active,
-                "frames_per_cycle": frames_per_cycle(st.n_active, st.wire_format),
+                "frames_per_cycle": st.frames_per_cycle,
                 "wire_format": st.wire_format,
                 "incomplete_detector_slots": sum(p._burst.n_incomplete for p in self._pipes.values()),
                 "pending_points": len(self._pending),
@@ -327,6 +327,6 @@ class Decoder:
            APK 现有的 `build_command_frame` 把 byte6（通道）恒置 0x00，
            于是没有任何办法单独关掉一个通道，而通道是**累加**的。
 
-        byte4 启/停、byte5 强度、byte6 通道。详见 `protocol.build_cmd`。
+        byte4 启/停、byte5 强度、byte6 通道、byte7 默认档长。详见 `protocol.build_cmd`。
         """
         return build_cmd(bool(run), int(gear), int(channel))

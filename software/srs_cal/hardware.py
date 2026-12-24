@@ -19,7 +19,7 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # 硬件实装五波长：670 / 770 / 810 / 850 / 950 nm。
 #
-# ⚠️ **950 nm 不进 SRS 反演**，只保留为质量/含水量参考通道。
+# 950 nm 默认只作参考，桌面工具可显式选入以作工程对照。
 #
 #    依据是**在体实测**，不是文献估算 —— 取 10 名成人前额的时域 DOS 实测
 #    μa(λ)（Zenodo 10.5281/zenodo.15828014，CC-BY 4.0），用本器件的四个
@@ -47,6 +47,19 @@ import numpy as np
 WAVELENGTHS_ALL_NM = np.array([670.0, 770.0, 810.0, 850.0, 950.0])
 WAVELENGTHS_NM = np.array([670.0, 770.0, 810.0, 850.0])      # 设计上进反演的四路
 WL_REFERENCE_ONLY_NM = np.array([950.0])                      # 仅作参考，不反演
+# 桌面在线默认文件和离线体模标定共用。安卓内置双波长配置保持独立。
+DESKTOP_SRS_NM = np.array([770.0, 810.0, 850.0])
+DESKTOP_AVG_CYCLES = 20
+
+
+def srs_wavelengths(values) -> np.ndarray:
+    """校验但不重排。JSON 的波长顺序必须和 G 的顺序一致。"""
+    wl = np.asarray(values, dtype=float)
+    if (wl.ndim != 1 or wl.size < 2 or not np.all(np.isin(wl, WAVELENGTHS_ALL_NM))
+            or not np.all(np.diff(wl) > 0)):
+        raise ValueError("请选择至少两个递增、不重复的器件波长（670/770/810/850/950 nm）")
+    return wl
+
 
 # ---------------------------------------------------------------------------
 # 810 nm：曾停用，2026-10-10 **恢复**
@@ -225,12 +238,7 @@ def geometry(gain_correction=None, k: float = 1.0, b: float = 0.0,
     gain_correction : 体模矩阵标定产出的 G(λ)，斜率域加性修正
     k, b            : 降氧标定产出的两参数线性修正，未标定时为 1.0 / 0.0
     wavelengths_nm  : 参与反演的波长。默认 `WAVELENGTHS_NM`（设计中的四路）。
-                      ⚠️ 810 当前停用（见本文件上方），在线/标定要显式传
-                      `WAVELENGTHS_ACTIVE_NM`。
-                      **默认值刻意保持为设计配置**：这个函数是共享的，
-                      selftest 验的就是四波长设计，悄悄改默认会让它在
-                      别处静默地换掉反演配置 —— 停用是运行期状态，
-                      不是设计变更，该由调用方显式声明。
+                      桌面端按加载的 JSON 显式传值，默认组合见 DESKTOP_SRS_NM。
     dark_level      : (n_wl, n_rho) 暗电平。必须给 —— 实测 3cm 暗电平是
                       **负的** −43,981，不扣会让 log10(I₃/I₄) 整体偏。
     """

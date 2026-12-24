@@ -11,7 +11,7 @@
 为什么要能扣暗电平：
   实测暗电平 3cm 是 **负的**（−43,981），4cm 是正的（+9,019），而且五个
   波长完全一致 —— 那是电子偏置不是光。不扣掉，log10(I3/I4) 会整体偏，
-  斜率算出来没有意义。新协议每档100帧聚合为一个点，灭灯档均值用于同轮扣暗。
+  斜率算出来没有意义。新协议每个完整档聚合为一个点，灭灯档均值用于同轮扣暗。
 
 窗口自身不碰串口，只按序号从主窗口的环形缓冲 raw_buf 里增量取帧，
 和 rawview 一样 —— 开着它不影响采集。
@@ -29,11 +29,11 @@ import pyqtgraph as pg
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from srs_cal import hardware as hw
-from srs_cal.protocol import DISTANCE_BY_CODE, WAVELENGTH_BY_CODE, WIRE_PAIRED
-from srs_cal.robust import BURST_DESCRIPTION, BurstAggregator
+from srs_cal.protocol import DISTANCES_CM, WAVELENGTHS_NM
+from srs_cal.robust import BurstAggregator, burst_description
 
-WLS = [WAVELENGTH_BY_CODE[c] for c in sorted(WAVELENGTH_BY_CODE)]   # 670..950
-RHOS = [DISTANCE_BY_CODE[c] for c in sorted(DISTANCE_BY_CODE)]      # 3.0, 4.0
+WLS = list(WAVELENGTHS_NM)   # 670..950
+RHOS = list(DISTANCES_CM)      # 3.0, 4.0
 WL_SRS = [float(w) for w in hw.WAVELENGTHS_NM]                      # 进反演的四路
 WL_REF = [float(w) for w in hw.WL_REFERENCE_ONLY_NM]                # 950，只存档
 
@@ -93,7 +93,7 @@ class LivePlotWindow(QtWidgets.QDialog):
         self.chk_dark = QtWidgets.QCheckBox("扣暗电平")
         self.chk_dark.setChecked(not self.parent().simulate)
         self.chk_dark.setToolTip(
-            f"新协议用同轮灭灯档扣暗。含灭灯档，{BURST_DESCRIPTION}。\n"
+            "新协议用同轮灭灯档扣暗。亮档和暗档都按采集窗口设置的帧数聚合。\n"
             "旧协议缺少暗样本时使用旁边的手填值。")
         self.chk_dark.toggled.connect(self._rebuild)
         self.spn_d3 = QtWidgets.QDoubleSpinBox()
@@ -221,7 +221,7 @@ class LivePlotWindow(QtWidgets.QDialog):
         v.addWidget(self.table)
 
         hint = QtWidgets.QLabel(
-            "新协议每个完整的100帧档画一个点。第三格显示灭灯档均值，"
+            "新协议每个完整档画一个点。第三格显示灭灯档均值，"
             "第四格用同档的远近读数计算斜率。任一路扣暗后小于等于0时，斜率留空。"
             "下表使用当前时间窗内的平均光强计算比值和斜率。"
             "「偏离光谱趋势」显示各波长的斜率与拟合趋势的差值。")
@@ -275,7 +275,8 @@ class LivePlotWindow(QtWidgets.QDialog):
         self.series = {(w, r): (deque(maxlen=MAXPTS), deque(maxlen=MAXPTS))
                        for w in [0.0] + list(WLS) for r in RHOS}
         self._channel = self.parent().channel()
-        self._burst = BurstAggregator()
+        self._burst = BurstAggregator(slot_frames=self.parent().slot_frames())
+        self.lbl_stat.setToolTip(burst_description(self._burst.slot_frames))
         self._paired = False
         self._pair_id = None
         self._pair = {}
@@ -304,7 +305,7 @@ class LivePlotWindow(QtWidgets.QDialog):
         self._seen = seq
         if f.channel != self._channel:
             return
-        if f.wire_format == WIRE_PAIRED:
+        if f.dual_detector:
             self._paired = True
             # 环形缓冲的 t 是图上相对于打开采集窗口的时间。
             for sample in self._burst.feed(replace(f, t_host=t)):
@@ -385,8 +386,9 @@ class LivePlotWindow(QtWidgets.QDialog):
         vs.append(slope)
 
     def _pull(self) -> None:
-        if self.parent().channel() != self._channel or (
-                self.buf and self.buf[0][0] > self._seen + 1 and self._seen >= 0):
+        if (self.parent().channel() != self._channel
+                or self.parent().slot_frames() != self._burst.slot_frames
+                or (self.buf and self.buf[0][0] > self._seen + 1 and self._seen >= 0)):
             self._rebuild()
             return
         for seq, t, f in list(self.buf):

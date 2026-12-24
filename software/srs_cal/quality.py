@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from srs_cal.protocol import ADC_FULL_SCALE
+
 # --- 标志分类 --------------------------------------------------------------
 KIND_CONFIG = "config"     # 常驻配置状态，不是异常
 KIND_LINK = "link"         # 串口链路
@@ -37,8 +39,6 @@ KIND_MONITOR = "monitor"   # 停用波长监视
 SEV_INFO, SEV_WARN, SEV_FAIL = "info", "warn", "fail"
 
 # --- 阈值 ------------------------------------------------------------------
-# ADC 24 位有符号，满量程 8,388,607（2026-10-09 实测削顶值）。
-ADC_FULL_SCALE = 8_388_607
 SATURATION_FRAC = 0.90
 
 # 暗电平量级上限。实测（三份数据，81 个 take）：

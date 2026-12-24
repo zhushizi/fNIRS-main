@@ -3,13 +3,15 @@
 
     python -m srs_cal.online --cal 标定_v1.json      # 用标定文件
     python -m srs_cal.online                          # 默认加载三波长试标定
+    python -m srs_cal.online --strict-clipping        # 按原始帧削顶剔除整轮
+    python -m srs_cal.online --slot-frames 100        # 使用每档 100 帧的标定时
     python -m srs_cal.online --cal none               # 无标定，只看相对变化
     python -m srs_cal.online --simulate               # 无硬件排练
 
 和采集程序的分工
 ----------------
     acquire.py      体模标定【采数据】——  离线，12 块各点一次
-    run_srs_v1.py   体模标定【算 G】  ——  离线，产出 标定参数/*.json
+    calibrate_srs.py   离线体模标定，按通道产出 JSON（兼容 run_srs_v1）
     online.py       这个           ——  在线，实时反演 TOI 与派生相对量
 
 界面（2026-10-26 改版，见 docs/online优化计划.md）
@@ -18,7 +20,8 @@
     调试    各波长 μa（反演中间量）
     时间窗可选 1 分钟 / 10 分钟 / 1 小时 / 全程；可打事件标记。
 
-TOI 逐帧独立反演，不依赖任何基线 —— 贴上就出数。
+TOI 在首个滑窗收齐后每完成一轮更新一次，不依赖基线。
+默认按每组均值判削顶。红点表示保留的周期有原始削顶，基线、相对量和 AUC 也参与试算。
 相对量（Δ 系列、THI、AUC）需要基线：开机后自动等信号稳定再设，
 也可「抓取当前」或手填 TOI。基线与 AUC 的全部判断在
 `fnirs_pipeline.srs.BaselineManager`，这里只调方法、读状态。
@@ -50,19 +53,19 @@ import pyqtgraph as pg
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 _HERE = Path(__file__).resolve().parent
-CAL_DIR = _HERE / "标定参数"      # 标定 json 都放这里，由 run_srs_v1 --emit-cal 产出
-# 固定默认标定，避免新的 --emit-cal 产物自动成为在线配置。
+CAL_DIR = _HERE / "标定参数"
+# 新生成的参数必须显式指定，不自动替换默认文件。
 DEFAULT_CAL = "标定_20261211_五块三波长_排除C2试标定.json"
-DEFAULT_WAVELENGTHS_NM = np.array([770.0, 810.0, 850.0])
 sys.path.insert(0, str(_HERE.parent))
 
 from srs_cal import calibration_const as CAL             # noqa: E402
 from srs_cal import hardware as hw                       # noqa: E402
-from srs_cal.acquire import (BAUDRATES, BRIGHTNESS_SETTLE_MS,    # noqa: E402
-                             DEFAULT_GEAR, DEFAULT_PORT,
-                             SerialWorker, SimWorker)
+from srs_cal.serial_io import (BAUDRATES, BRIGHTNESS_SETTLE_MS,    # noqa: E402
+                               DEFAULT_GEAR, DEFAULT_PORT, DEFAULT_SLOT_FRAMES)
+from srs_cal.workers import SerialWorker, SimWorker                # noqa: E402
 from srs_cal.archive import RawArchive                   # noqa: E402
-from srs_cal.robust import BURST_DESCRIPTION, BURST_METHOD, CYCLE_METHOD  # noqa: E402
+from srs_cal.robust import (burst_description, burst_method, CYCLE_METHOD,  # noqa: E402
+                            MEAN_CLIP_CYCLE_METHOD)
 from fnirs_pipeline.srs import (AUC_REL_DROP, BASELINE_N,  # noqa: E402
                                 SETTLE_MAX_REL, SETTLE_MAX_TOI_PTS,
                                 SETTLE_WIN_S, BaselineManager)
@@ -70,14 +73,17 @@ from srs_cal.chpipe import ChannelPipeline, TimeBase     # noqa: E402
 from srs_cal.quality import summarize, SEV_FAIL          # noqa: E402
 from srs_cal.protocol import (BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX,  # noqa: E402
                               BRIGHTNESS_MIN, CHANNEL_MAX, CHANNEL_MIN,
-                              CMD_START, CMD_START_CH2, CMD_STOP_CH1,
-                              EXPECTED_CHANNEL, build_brightness, build_cmd,
-                              frames_per_cycle)
+                              CHANNELS_ALL, SLOT_FRAMES_MIN, SLOT_FRAMES_MAX,
+                              WIRE_LEGACY, validate_slot_frames, command_slot_frames,
+                              WIRE_GROUPED, SAMPLE_RATE_HZ, grouped_cycle_seconds,
+                              build_brightness, build_cmd,
+                              command_fields, frames_per_cycle)
 
-# DEFAULT_PORT / DEFAULT_GEAR 定义在 acquire.py，这里只 import（见上方 import 行）。
+# DEFAULT_PORT / DEFAULT_GEAR 由 serial_io 统一配置。
 # 两个程序共用一份，避免各改各的、悄悄跑偏。命令行 --port / --gear 可临时覆盖。
 
 RHO = hw.RHO_CM
+DEFAULT_WAVELENGTHS_NM = hw.DESKTOP_SRS_NM
 # 与 liveplot.py 同一套配色。键要覆盖**全部**器件波长，不能只列当前
 # 在用的几路 —— WAVELENGTHS_ACTIVE_NM 变过（810 停用又恢复），
 # 按当时在用的波长写死，下次一改就 KeyError。
@@ -90,9 +96,9 @@ MAXPTS = 20000
 REFRESH_HZ = 10
 # 默认合并多少个扫描周期出一个 TOI。
 #
-# ⚠️ 2026-10-22 由 10 改为 20，依据是 10 分钟体模静置实测（真值恒定，
+# 旧固件 2026-10-22 由 10 改为 20，依据是 10 分钟体模静置实测（真值恒定，
 #    离散全部是仪器的）。原值注释写「≈1 秒」是按早期假设的帧率写的，
-#    **真实扫描速率只有 0.657 周期/秒**，10 个周期其实是 15 秒。
+#    当时每秒 0.657 周期。当前协议的窗口时长按实收帧率和活跃组数换算。
 #
 #      N    窗口 s   滞后 s   TOI std（插值扣暗后）
 #      10    15.2     7.6      3.06
@@ -105,7 +111,7 @@ REFRESH_HZ = 10
 #    （±1.59 %O₂）—— 再往下降，瓶颈就不是它了。
 #
 #    滑动窗口：加大 N **不降低出点率**，代价只是滞后（约 N/2 个周期）。
-DEFAULT_AVG = 20
+DEFAULT_AVG = hw.DESKTOP_AVG_CYCLES
 # 基线攒多少个点（BASELINE_N）及其理由已移到 fnirs_pipeline/srs.py，
 # 与 BaselineManager 放在一起 —— 安卓端拿到的是同一个数。
 #
@@ -128,6 +134,9 @@ class Calibration:
     def __init__(self, doc: dict | None = None, *,
                  wavelengths_nm: np.ndarray = hw.WAVELENGTHS_ACTIVE_NM) -> None:
         self.doc = doc or {}
+        self.channel = self.doc.get("channel", CAL.CAL_CHANNEL)
+        if type(self.channel) is not int or not CHANNEL_MIN <= self.channel <= CHANNEL_MAX:
+            raise ValueError("标定文件通道号无效")
         self.wavelengths_nm = np.asarray(wavelengths_nm, dtype=float)
         self.wl_error = ""           # 波长集不匹配时的说明，空串表示通过
         self.gain = (np.asarray(doc["gain_correction"], float)
@@ -185,7 +194,9 @@ class Calibration:
                     "绝对值无意义。用 --cal 指定标定文件。", False)
         c = self.doc.get("caveats", [])
         sd = self.doc.get("expected_toi_sd_pct")
-        head = f"标定 {self.doc.get('version','?')}（{self.doc.get('created','?')}）"
+        head = f"通道 {self.channel} 标定 {self.doc.get('version','?')}（{self.doc.get('created','?')}）"
+        if 950 in self.wavelengths_nm:
+            head += "　⚠ 950 nm 仅作实验对照"
         if sd:
             head += f"　体模换块推算 TOI 波动 ±{sd:.1f} %O₂"
         if not self.kb_set:
@@ -194,14 +205,17 @@ class Calibration:
 
     @staticmethod
     def load(path: Path) -> "Calibration":
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        got = np.asarray(doc.get("wavelengths_nm", []), dtype=float)
-        wavelengths_nm = hw.WAVELENGTHS_ACTIVE_NM
-        if path.name == DEFAULT_CAL or np.array_equal(got, DEFAULT_WAVELENGTHS_NM):
-            wavelengths_nm = DEFAULT_WAVELENGTHS_NM
-        elif np.array_equal(got, hw.WAVELENGTHS_NM):
-            wavelengths_nm = hw.WAVELENGTHS_NM
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(doc, dict):
+            raise ValueError(f"标定文件 {path.name} 格式错误")
+        wavelengths_nm = hw.srs_wavelengths(doc.get("wavelengths_nm", []))
+        if path.name == DEFAULT_CAL and not np.array_equal(wavelengths_nm, DEFAULT_WAVELENGTHS_NM):
+            raise ValueError(f"默认标定文件 {path.name} 波长与桌面默认配置不匹配")
+        if not np.array_equal(doc.get("rho_cm", RHO), RHO):
+            raise ValueError(f"标定文件 {path.name} 源探距离不匹配")
         cal = Calibration(doc, wavelengths_nm=wavelengths_nm)
+        if not np.isfinite([cal.k, cal.b]).all():
+            raise ValueError(f"标定文件 {path.name} 的 k/b 非有限值")
         if not cal.calibrated:
             raise ValueError(
                 f"标定文件 {path.name}：{cal.wl_error or '缺少 gain_correction'}。"
@@ -211,38 +225,43 @@ class Calibration:
 
 class OnlineWindow(QtWidgets.QWidget):
     def __init__(self, cal: Calibration, simulate: bool = False,
-                 archive_dir=None) -> None:
+                 archive_dir=None, *, extra_calibrations=(),
+                 slot_frames: int = DEFAULT_SLOT_FRAMES, mean_clip: bool = True) -> None:
         super().__init__()
+        # 连口时使用统一的初始档长。之后光强、档长都按通道独立设置。
+        self._default_slot = validate_slot_frames(slot_frames)
+        self._slot_by_ch = dict.fromkeys(CHANNELS_ALL, self._default_slot)
+        self._opening = False
         self.cal = cal
+        self.calibrations = {cal.channel: cal}
+        for other in extra_calibrations:
+            if other.channel in self.calibrations:
+                raise ValueError(f"通道 {other.channel} 重复指定标定")
+            if not np.array_equal(other.wavelengths_nm, cal.wavelengths_nm):
+                raise ValueError("同一在线窗口的各通道须使用相同波长组合")
+            self.calibrations[other.channel] = other
+        # 旧版不带通道号的单文件沿用共用模式。明确标了通道的文件仅用于对应探头。
+        self._share_legacy = "channel" not in cal.doc and len(self.calibrations) == 1
+        self._uncalibrated = Calibration(wavelengths_nm=cal.wavelengths_nm)
         self.simulate = simulate
+        self.mean_clip = mean_clip and not simulate
         # 归档落点。None = 用 archive.DEFAULT_DIR。
         # 可配置是医疗设备的基本要求：换盘、指定数据区、测试时隔离。
         self.archive_dir = archive_dir
         self.worker: QtCore.QThread | None = None
         self.archive: RawArchive | None = None
-        # 使用当前标定对应的反演波长。
-        # ⚠️ **不传 dark_level**：暗电平已经在 _on_frames 里用每个周期的
-        #    暗时隙逐帧扣过了。再把标定文件里的静态暗传进来会扣两次。
-        #    标定文件里的 dark_level 只对旧固件（无暗槽）有意义。
-        #
-        # ⚠️ **四个通道共用这一份 geom**（2026-10-29 用户决定：先不等每通道
-        #    各标一份）。换通道 = 换探头 = 换光学套件，G(λ) 不跨套件转移，
-        #    所以非 1 号通道的 TOI **绝对值不可信**，只能看相对变化。
-        #    这一条在 `_refresh_chan_label` 里对操作者显形。
-        self._geom_shared = hw.geometry(gain_correction=cal.gain,
-                                        k=cal.k, b=cal.b,
-                                        wavelengths_nm=cal.wavelengths_nm)
+        # 几何参数随通道建在 _pipe_for。静态暗值仅留档，在线始终动态扣暗。
         # 各通道共享的时间原点 —— 多通道的曲线要能叠在一张图上比左右差异。
         self.tb = TimeBase()
         # 通道号 → 该通道的测量流水线。**以回传为准**：见到哪个通道的帧
         # 就给它建一条（_on_frames 里），不按我们下发过什么建。
         # 这里先建默认通道的那条，使单通道行为与改造前完全一致。
         self.pipes: dict[int, ChannelPipeline] = {}
-        self._view_ch = EXPECTED_CHANNEL      # 界面当前在看哪个通道
+        self._view_ch = cal.channel
         # 工具栏「平均」的当前值。新建的流水线要按它开窗口，否则后来
         # 出现的通道会用默认长度，两条曲线的平滑程度不一样。
         self._need_ui = DEFAULT_AVG
-        self._pipe_for(EXPECTED_CHANNEL)
+        self._pipe_for(self._view_ch)
         # 通道校验：**以回传为准**。下发了 byte6 不等于设备真的切了 ——
         # 2026-10-28 实测：下发通道 2，292 帧回来 byte10 全是 01，
         # 且十路读数与通道 1 相差都在 ±1% 内（就是两次采集的正常起伏）。
@@ -283,6 +302,9 @@ class OnlineWindow(QtWidgets.QWidget):
             "last_I", "last_res", "last_n", "last_flags", "last_rejected",
             "_q_net", "_q_dark", "_last_used")
 
+    def _cal_for(self, ch):
+        return self.calibrations.get(ch, self.cal if self._share_legacy else self._uncalibrated)
+
     def _pipe_for(self, ch: int) -> ChannelPipeline:
         """取（必要时新建）某通道的流水线。
 
@@ -291,12 +313,20 @@ class OnlineWindow(QtWidgets.QWidget):
         """
         p = self.pipes.get(int(ch))
         if p is None:
+            cal = self._cal_for(ch)
+            geometry = hw.geometry(gain_correction=cal.gain, k=cal.k, b=cal.b,
+                                   wavelengths_nm=cal.wavelengths_nm)
             p = self.pipes[int(ch)] = ChannelPipeline(
-                ch, self._geom_shared, wl=self.cal.wavelengths_nm,
+                ch, geometry, wl=cal.wavelengths_nm,
                 rho=RHO, need=self._need_ui,
-                kb_calibrated=self.cal.kb_set, timebase=self.tb,
-                maxpts=MAXPTS)
+                kb_calibrated=cal.kb_set, timebase=self.tb,
+                maxpts=MAXPTS, slot_frames=self._slot_by_ch[ch], mean_clip=self.mean_clip)
         return p
+
+    @property
+    def slot_frames(self) -> int:
+        """当前查看通道的处理档长，不含输入框中尚未提交的修改。"""
+        return self._slot_by_ch[self._view_ch]
 
     @property
     def pipe(self) -> ChannelPipeline:
@@ -317,13 +347,14 @@ class OnlineWindow(QtWidgets.QWidget):
     def _build(self) -> None:
         self.setWindowTitle("在线解码器 —— SRS TOI 与派生相对量"
                             + ("（模拟器）" if self.simulate else ""))
-        self.resize(1120, 980)
+        self.resize(1340, 980)
         pg.setConfigOption("background", "w")
         pg.setConfigOption("foreground", "k")
         root = QtWidgets.QVBoxLayout(self)
 
         bar = QtWidgets.QHBoxLayout()
         self.cmb_port = QtWidgets.QComboBox(); self.cmb_port.setMinimumWidth(210)
+        self.cmb_port.setMaximumWidth(280)
         self.cmb_baud = QtWidgets.QComboBox(); self.cmb_baud.addItems(BAUDRATES)
         self.cmb_baud.setEditable(True)
         self.btn_refresh = QtWidgets.QPushButton("刷新")
@@ -331,49 +362,50 @@ class OnlineWindow(QtWidgets.QWidget):
         self.spn_avg = QtWidgets.QSpinBox()
         self.spn_avg.setRange(1, 300); self.spn_avg.setValue(DEFAULT_AVG)
         self.spn_avg.setSuffix(" 周期/点")
-        self.spn_avg.setToolTip("\n".join((
-            "每收到一轮完整扫描，更新最近 N 个周期的滑动窗口。",
-            "反演波长或相邻灭灯档在取样段削顶时剔除整轮。",
-            "各反演波长、远近两端只共同平均同一批有效周期。",
-            "窗口少于 4 个周期时停用 MAD，仍检查非正值和非有限值。",
-            "新协议单通道每轮约 2.4 秒，20 周期约 48 秒，另需等待下一次灭灯。")))
-        # 设备上电即连续发数据、不响应启停，但**接受光源档位指令**
-        # （厂家 2026-10-10）。所以没有开始/停止按钮，只有档位。
+        self.btn_conn.setToolTip(
+            f"连接成功后仅启动所选通道，光强 {DEFAULT_GEAR}、每档 {self._default_slot} 帧。")
         self.spn_bright = QtWidgets.QSpinBox()
         self.spn_bright.setRange(BRIGHTNESS_MIN, BRIGHTNESS_MAX)
         self.spn_bright.setValue(BRIGHTNESS_DEFAULT)
         self.spn_bright.setSuffix(f"/{BRIGHTNESS_MAX}")
         self.spn_bright.setToolTip(
             f"光源档位 0~{BRIGHTNESS_MAX} 共 {BRIGHTNESS_MAX + 1} 档，"
-            f"上电默认 {BRIGHTNESS_DEFAULT}。改动立即下发。\n"
+            f"默认 {BRIGHTNESS_DEFAULT}。回车立即下发，连续调节在停顿 {BRIGHTNESS_SETTLE_MS} ms 后发送。\n"
             "⚠️ G(λ) 是在某个档位下标定的。换档位会不会改 LED 谱形尚未验证 ——\n"
             "   在线测量建议保持与标定时相同的档位。")
-        # 同 acquire：连点不逐帧下发，静默期后只发最后一次。
-        self.spn_bright.setKeyboardTracking(False)
+        self.spn_slot_frames = QtWidgets.QSpinBox()
+        self.spn_slot_frames.setRange(SLOT_FRAMES_MIN, SLOT_FRAMES_MAX)
+        self.spn_slot_frames.setSuffix(" 帧")
+        self.spn_slot_frames.setValue(self.slot_frames)
+        self.spn_slot_frames.setToolTip(
+            f"当前通道的灭灯和五个波长共用档长（{SLOT_FRAMES_MIN}～{SLOT_FRAMES_MAX} 帧）。\n"
+            f"回车立即发送，连续调节停顿 {BRIGHTNESS_SETTLE_MS} ms 后发送。\n"
+            "与光强一起发送并启动本通道。更改档长会清除本通道曲线、基线和平均窗口。")
+        self.lbl_slot_duration = QtWidgets.QLabel()
+        self.spn_slot_frames.valueChanged.connect(self._sync_slot_duration)
+        self._sync_slot_duration()
+        # 光强和帧数共用一条指令，连续调节只发送一次最终组合。
         self._bright_timer = QtCore.QTimer(self)
         self._bright_timer.setSingleShot(True)
         self._bright_timer.setInterval(BRIGHTNESS_SETTLE_MS)
         self._bright_timer.timeout.connect(self._send_brightness)
-        self.spn_bright.valueChanged.connect(self._bright_timer.start)
-        # 采集通道。与档位共用同一条指令帧（byte5 档位、byte6 通道），
-        # 所以改通道也走 _send_brightness。
+        for spin in (self.spn_bright, self.spn_slot_frames):
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(lambda _value: self._bright_timer.start())
+            spin.lineEdit().returnPressed.connect(self._send_brightness)
         self.cmb_chan = QtWidgets.QComboBox()
         for c in range(CHANNEL_MIN, CHANNEL_MAX + 1):
             self.cmb_chan.addItem(f"通道 {c}", c)
+        self.cmb_chan.setCurrentIndex(self.cmb_chan.findData(self._view_ch))
         self.cmb_chan.setToolTip("\n".join((
-            f"采集通道 {CHANNEL_MIN}~{CHANNEL_MAX}。改动立即下发"
-            "（指令帧 byte6，与光源档位同一帧）。",
-            "",
-            "通道是**累加**的，不是切换（厂家文档「累加依次」+ 2026-10-29 实测）：",
-            "   下发 2 号之后 1 号仍在跑，设备把帧率翻倍，",
-            "   每个通道自己的周期率不变（恒 0.656 周期/s）。",
-            "   要关掉某个通道，用「关闭通道一」那类停止帧（byte4=0x00）。",
-            "",
-            "⚠️ 换通道 = 换探头 = 换光学套件，**G(λ) 标定不跨套件转移**。",
-            "   当前四个通道**共用 1 号通道的标定**（2026-10-29 决定），",
-            "   所以非 1 号通道的 TOI **绝对值不可信**，只能看相对变化。")))
+            "切换查看通道不会下发指令。启停请用各通道复选框。",
+            f"各组档内采样率为 {SAMPLE_RATE_HZ:g} Hz。灭灯时各组独立回传、分别扣暗。",
+            "光强和每档帧数按通道独立设置。",
+            "标定只适用于对应探头。单独使用未标注通道的旧文件时沿用共用模式。")))
         self.cmb_chan.currentIndexChanged.connect(self._on_channel)
         self.lbl_chan = QtWidgets.QLabel("")
+        self.lbl_chan.setWordWrap(True)
+        self.lbl_chan.hide()
         self.lbl_chan.setStyleSheet("color:#8a5a00")
         # 每通道的开/关。档位沿用上面那个 spn_bright（它按"当前通道"下发，
         # 而档位本身是按通道生效的 —— 实测），这里只管启停。
@@ -392,8 +424,8 @@ class OnlineWindow(QtWidgets.QWidget):
                 f"  取消 → 下发停止帧 byte4=00、byte6={c:02X}。",
                 "",
                 "⚠️ 勾上**不代表**设备真的开了 —— 右边的回传状态才算。",
-                "   设备上电默认就在发 1 号通道，所以 1 号初始是勾上的。")))
-            cb.setChecked(c == EXPECTED_CHANNEL)
+                "   请以设备实际回传为准。")))
+            cb.setChecked(c == self._view_ch)
             cb.toggled.connect(lambda on, ch=c: self._on_chan_toggle(ch, on))
             self.chk_ch[c] = cb
             self._gear_by_ch[c] = BRIGHTNESS_DEFAULT
@@ -411,60 +443,58 @@ class OnlineWindow(QtWidgets.QWidget):
         self.btn_reset.clicked.connect(lambda: self._reset())
         for w in (QtWidgets.QLabel("串口"), self.cmb_port,
                   QtWidgets.QLabel("波特率"), self.cmb_baud,
-                  self.btn_refresh, self.btn_conn,
-                  QtWidgets.QLabel("  光源"), self.spn_bright,
-                  QtWidgets.QLabel("  查看"), self.cmb_chan, self.lbl_chan,
-                  QtWidgets.QLabel("  开通道"), *self.chk_ch.values(),
-                  self.lbl_chan_live,
-                  QtWidgets.QLabel("  平均"), self.spn_avg, self.lbl_avg,
-                  self.btn_reset):
+                  self.btn_refresh, self.btn_conn):
             bar.addWidget(w)
-        bar.addStretch(1)
+        bar.addSpacing(10)
         # 原始归档：**默认开启**。连续监护设备出了异常必须能回看，
         # 而「忘了打开」正好发生在最需要它的时候。关闭是显式动作。
-        self.chk_rec = QtWidgets.QCheckBox("记录原始数据")
+        self.chk_rec = QtWidgets.QCheckBox("原始归档")
         self.chk_rec.setChecked(True)
         self.chk_rec.setToolTip(
             "把串口来的原始帧原样落盘，供事后重放。\n"
             "目录 srs_cal/原始归档/，每小时一个文件，总量超上限自动删最旧。\n"
             "⚠️ 归档失败不会中断测量，只在这里提示。")
         self.lbl_rec = QtWidgets.QLabel("")
+        self.lbl_rec.setWordWrap(True)
         self.lbl_rec.setStyleSheet("color:#888")
         bar.addWidget(self.chk_rec)
-        bar.addWidget(self.lbl_rec)
+        bar.addWidget(self.lbl_rec, 1)
+        self.lbl_tx = QtWidgets.QLabel()
+        self.lbl_tx.setToolTip("仅表示串口驱动已写入完整指令。下位机不回读光强，请核对实际回传。")
+        bar.addWidget(self.lbl_tx)
+        bar.addSpacing(10)
         self.lbl_link = QtWidgets.QLabel("未连接")
         self.lbl_link.setStyleSheet("color:#888")
         bar.addWidget(self.lbl_link)
         root.addLayout(bar)
+        settings = QtWidgets.QHBoxLayout()
+        self.lbl_avg.setWordWrap(True)
+        for w in (QtWidgets.QLabel("查看"), self.cmb_chan,
+                  QtWidgets.QLabel("  开通道"), *self.chk_ch.values(), self.lbl_chan_live,
+                  QtWidgets.QLabel("  光强"), self.spn_bright,
+                  QtWidgets.QLabel("  每档"), self.spn_slot_frames, self.lbl_slot_duration,
+                  QtWidgets.QLabel("  平均"), self.spn_avg):
+            settings.addWidget(w)
+        settings.addWidget(self.lbl_avg, 1)
+        settings.addWidget(self.btn_reset)
+        root.addLayout(settings)
         root.addLayout(self._build_bar2())
+        root.addWidget(self.lbl_chan)
+        # 短按钮按当前字体留出边距，给串口状态、基线和事件名留空间。
+        for btn in (self.btn_refresh, self.btn_conn, self.btn_reset,
+                    self.btn_bl_apply, self.btn_mark):
+            btn.setMaximumWidth(btn.fontMetrics().horizontalAdvance(btn.text()) + 28)
         self.chk_rec.toggled.connect(self._toggle_record)
         self.btn_refresh.clicked.connect(self._refresh_ports)
         self.btn_conn.clicked.connect(self._toggle_conn)
         if self.simulate:
-            for w in (self.cmb_port, self.cmb_baud, self.btn_refresh):
+            for w in (self.cmb_port, self.cmb_baud, self.btn_refresh, self.spn_slot_frames):
                 w.setEnabled(False)
 
         # 标定状态横幅 —— 常驻，不可关闭
-        text, ok = self.cal.banner()
-        if not self.simulate:
-            text += "　｜ " + BURST_DESCRIPTION
-            if self.cal.calibrated and self.cal.doc.get("burst_method") != BURST_METHOD:
-                text += "。标定文件未确认使用同一处理方法，TOI 可能偏移，建议重新标定。"
-                ok = False
-        # L2.5 的**常驻配置项**并入同一条横幅：它们每次测量都成立，
-        # 若混进逐次异常行会把真异常淹没（告警疲劳）。这里只呈现一次。
-        cfg = [f.text for f in self.quality.config_flags()
-               if f.code != "kb_uncalibrated"]      # k/b 已在 banner 里说过
-        if cfg:
-            text += "　｜ " + "；".join(cfg)
-        self.lbl_cal = QtWidgets.QLabel(text)
+        self.lbl_cal = QtWidgets.QLabel()
         self.lbl_cal.setWordWrap(True)
-        self.lbl_cal.setStyleSheet(
-            "padding:7px;border-radius:4px;"
-            + ("background:#e4f7ee;color:#0d6e4b;border:1px solid #1baf7a"
-               if ok else
-               "background:#fdf3e3;color:#8a5a00;border:1px solid #e0a94f;"
-               "font-weight:bold"))
+        self._refresh_calibration()
         root.addWidget(self.lbl_cal)
 
         # 大号读数
@@ -494,6 +524,8 @@ class OnlineWindow(QtWidgets.QWidget):
             QtWidgets.QHeaderView.Stretch)
         mono = QtGui.QFont("Consolas"); mono.setStyleHint(QtGui.QFont.Monospace)
         self.tbl.setFont(mono)
+        self.tbl.setMinimumWidth(self.tbl.verticalHeader().width()
+                                 + 4 * (self.tbl.fontMetrics().horizontalAdvance("8,388,607") + 10))
         mid.addWidget(self.tbl, 1)
         root.addLayout(mid)
 
@@ -501,7 +533,8 @@ class OnlineWindow(QtWidgets.QWidget):
         #    调试页：μa（反演中间量）。2026-10-26 前 μa 与 MBLL 占了主页两行。
         self.tabs = QtWidgets.QTabWidget()
         glw = pg.GraphicsLayoutWidget()
-        self.p_toi = glw.addPlot(row=0, col=0, title="TOI")
+        title = "TOI · 实验模式，红点为原始削顶影响的试算值" if self.mean_clip else "TOI"
+        self.p_toi = glw.addPlot(row=0, col=0, title=title)
         self.p_toi.showGrid(x=True, y=True, alpha=0.3)
         self.p_toi.setLabel("left", "TOI (%)")
         self.p_toi.addLegend(offset=(-10, 8), labelTextSize="8pt")
@@ -511,15 +544,19 @@ class OnlineWindow(QtWidgets.QWidget):
         # 为什么只有这一张图叠加：4 通道 × ΔHbO/ΔHbR/ΔtHb = 12 条曲线没法读。
         # 其余五张图只画"当前查看的通道"，由工具栏的「查看」下拉切换。
         self.c_toi_ch: dict[int, object] = {}
+        self.c_clip_ch = {}
         for c in range(CHANNEL_MIN, CHANNEL_MAX + 1):
             cur = self.p_toi.plot(
                 pen=pg.mkPen(CHAN_COLOR[c],
-                             width=2 if c == EXPECTED_CHANNEL else 1.6),
+                             width=2 if c == self._view_ch else 1.6),
                 name=f"TOI 通道 {c}")
             cur.setClipToView(True)
             self.c_toi_ch[c] = cur
+            if self.mean_clip:
+                self.c_clip_ch[c] = self.p_toi.plot(
+                    pen=None, symbol="o", symbolSize=5, symbolBrush="#c33", symbolPen=None)
         # `c_toi` 保留成"当前查看通道那条" —— 既有代码与自检都按这个名字读。
-        self.c_toi = self.c_toi_ch[EXPECTED_CHANNEL]
+        self.c_toi = self.c_toi_ch[self._view_ch]
         # 基线与 AUC 警戒线画成**数据曲线**而不是 InfiniteLine：后者不参与
         # 自动缩放，TOI 远高于警戒线时那条线会落在视野外，等于没画。
         self.c_bl_line = self.p_toi.plot(
@@ -670,7 +707,7 @@ class OnlineWindow(QtWidgets.QWidget):
         # —— 基线 ——
         self.btn_capture = QtWidgets.QPushButton("抓取当前")
         self.btn_capture.setToolTip("\n".join((
-            f"立即取之后 {BASELINE_N} 个点（约 {BASELINE_N / 0.657:.0f} 秒）的均值"
+            f"取之后 {BASELINE_N} 个有效点的均值"
             "作为基线，不等稳定判据。",
             "ΔHbO / ΔHbR / ΔtHb / THI / ΔTOI 全部相对它计算。",
             "",
@@ -693,7 +730,8 @@ class OnlineWindow(QtWidgets.QWidget):
         self.btn_bl_apply = QtWidgets.QPushButton("应用")
         self.btn_bl_apply.clicked.connect(self._on_manual_toi)
         self.lbl_bl = QtWidgets.QLabel("基线：—")
-        self.lbl_bl.setMinimumWidth(330)
+        self.lbl_bl.setWordWrap(True)
+        self.lbl_bl.setMinimumWidth(150)
 
         # —— AUC ——
         self.btn_auc_reset = QtWidgets.QPushButton("AUC复位")
@@ -706,6 +744,8 @@ class OnlineWindow(QtWidgets.QWidget):
             "实测静止体模 10 分钟能凭空攒 662~1013 %·s。")))
         self.btn_auc_reset.clicked.connect(self._on_auc_reset)
         self.lbl_auc = QtWidgets.QLabel("警戒线：待基线")
+        self.lbl_auc.setWordWrap(True)
+        self.lbl_auc.setMinimumWidth(self.lbl_auc.sizeHint().width())
 
         # —— 时间窗 ——
         self.cmb_span = QtWidgets.QComboBox()
@@ -717,6 +757,7 @@ class OnlineWindow(QtWidgets.QWidget):
         # —— 事件标记 ——
         self.txt_event = QtWidgets.QLineEdit()
         self.txt_event.setPlaceholderText("事件名（可空）")
+        self.txt_event.setMinimumWidth(88)
         self.txt_event.setMaximumWidth(150)
         self.txt_event.returnPressed.connect(self._on_mark)
         self.btn_mark = QtWidgets.QPushButton("标记")
@@ -726,25 +767,15 @@ class OnlineWindow(QtWidgets.QWidget):
             "时刻与归档里的 t_host 同一个钟，可对齐回放。")
         self.btn_mark.clicked.connect(self._on_mark)
 
-        # —— 两条固定的协议测试帧（2026-10-29，用户逐字节指定）——
-        # 放在最右、与临床控件之间隔一个 stretch：「关闭通道一」会停数据流，
-        # 监护中误点代价不小（能不能用启动帧恢复还没验过）。
+        # 快捷启停与各通道复选框共用相同的档长和光强设置。
         self.btn_cmd_ch2 = QtWidgets.QPushButton("启动通道2")
         self.btn_cmd_ch2.setToolTip(
-            "原样下发：55 AA 1A 01 01 64 02 … 82\n"
-            "（启动 | 强度 100 | 二通道）\n\n"
-            "⚠️ 2026-10-28 实测：下发通道 2 后回传的 byte10 仍是 01。\n"
-            "   若这次仍无变化，通道状态行会直接写出来。\n"
-            "⚠️ 发出后清屏、换归档文件 —— 换通道 = 换光学套件，标定不再成立。")
+            "使用通道 2 上次设置的光强和每档帧数。")
         self.btn_cmd_ch2.clicked.connect(self._on_cmd_start_ch2)
         self.btn_cmd_stop = QtWidgets.QPushButton("关闭通道一")
         self.btn_cmd_stop.setStyleSheet("color:#a33208;font-weight:bold")
         self.btn_cmd_stop.setToolTip(
-            "原样下发：55 AA 1A 01 00 00 01 … 1C\n"
-            "（停止 | 强度 0 | 一通道）\n\n"
-            "⚠️ 停止帧**从未实测过**。设备一直是上电即连续发数据。\n"
-            "   生效的标志是帧率掉到 0；恢复只能靠再发启动帧，\n"
-            "   万一启动帧也不被接受，就得重新上电。先在体模上试。")
+            "向通道 1 发送停止帧，保留该通道的光强和每档帧数。")
         self.btn_cmd_stop.clicked.connect(self._on_cmd_stop_ch1)
 
         for w in (QtWidgets.QLabel("基线"), self.btn_capture,
@@ -753,26 +784,40 @@ class OnlineWindow(QtWidgets.QWidget):
                   self.btn_auc_reset, self.lbl_auc, QtWidgets.QLabel("｜ 窗口"),
                   self.cmb_span, QtWidgets.QLabel("｜ 事件"),
                   self.txt_event, self.btn_mark):
-            bar.addWidget(w)
-        bar.addStretch(1)
+            bar.addWidget(w, 1 if w is self.lbl_bl else 0)
         bar.addWidget(QtWidgets.QLabel("协议测试"))
         bar.addWidget(self.btn_cmd_ch2)
         bar.addWidget(self.btn_cmd_stop)
         return bar
 
-    def _sync_avg(self) -> None:
-        """显示平均窗口对应多少秒 —— 用**实测**帧率，不用假设值。
+    def _sync_slot_duration(self) -> None:
+        n = self.spn_slot_frames.value()
+        self.lbl_slot_duration.setText(
+            "模拟" if self.simulate else f"{1000 * n / SAMPLE_RATE_HZ:g} ms / 档")
+        self.spn_avg.setToolTip("\n".join((
+            "每收到一轮完整扫描，更新最近 N 个周期的滑动窗口。",
+            ("实验模式下，反演波长或相邻灭灯任一组均值触顶或触底时剔除整轮。\n"
+             "原始削顶率统计窗口内两端反演波长与相邻灭灯的取样段，共用灭灯只计一次。\n"
+             "原始削顶的试算点也参与基线、相对量和 AUC 计算，结果可能失真。"
+             if self.mean_clip else "反演波长或相邻灭灯档在取样段削顶时剔除整轮。"),
+            "各反演波长、远近两端只共同平均同一批有效周期。",
+            "窗口少于 4 个周期时停用 MAD，仍检查非正值和非有限值。",
+            f"按每档 {n} 帧估计，单组每轮约 {grouped_cycle_seconds(1, n):g} 秒，"
+            f"双组同档长共用灭灯时约 {grouped_cycle_seconds(2, n):g} 秒。"
+            "首个结果还需等待下一次灭灯。")))
 
-        早先这里写死按 100 帧/s 换算。真机到底多少帧/s 从没实测过，
-        按假设显示等于骗人。没数据时就老实显示「待测」。
-        """
+    def _sync_avg(self) -> None:
+        """按当前通道的实测扫描周期显示窗口时长。"""
         n = self.spn_avg.value()
         cps = self._cycles_per_s()
         if cps > 0:
             self.lbl_avg.setText(f"窗口 ≈ {n / cps:.1f} s，"
-                                 f"出点 {cps:.1f}/s")
+                                 f"每轮 {1 / cps:.2f} s")
         else:
-            self.lbl_avg.setText("速率待测")
+            st = getattr(self.worker, "stream", None)
+            warning = (st.slot_warning(self.channel()) if self._fps > 0
+                       and getattr(st, "wire_format", None) == WIRE_GROUPED else "")
+            self.lbl_avg.setText(warning or "速率待测")
 
     def _n_active(self) -> int:
         """回传里还在发帧的通道数。**以回传为准**，不看我们下发过几个。"""
@@ -780,15 +825,14 @@ class OnlineWindow(QtWidgets.QWidget):
         return getattr(st, "n_active", 1) if st is not None else 1
 
     def _cycles_per_s(self) -> float:
-        """实测的「本通道」周期率 = 帧率 ÷ (12 × 活跃通道数)。
-
-        ⚠️ 必须除以活跃通道数。多通道同采时设备把帧率成倍提高，但每个
-           通道自己的周期率不变（2026-10-29 实测：双通道 15.6 帧/s，
-           ch1 仍是 0.656 周期/s）。只除 12 会按通道数成倍偏高。
-        """
+        """按当前组的完整灭灯间隔计时，兼容有无等待帧的固件。"""
         if self._fps <= 0:
             return 0.0
-        version = getattr(getattr(self.worker, "stream", None), "wire_format", "legacy")
+        st = getattr(self.worker, "stream", None)
+        version = getattr(st, "wire_format", WIRE_LEGACY)
+        if version == WIRE_GROUPED:
+            period = st.measured_cycle_seconds(self.channel())
+            return 1 / period if period else 0.0
         return self._fps / frames_per_cycle(self._n_active(), version)
 
     # -- 串口 --------------------------------------------------------------
@@ -823,11 +867,7 @@ class OnlineWindow(QtWidgets.QWidget):
             return
         i = self.cmb_port.findData(port)
         self.cmb_port.setCurrentIndex(i)
-        self._toggle_conn()
-        if self.worker is None:                 # 开口失败，_on_failed 已提示
-            return
-        self.spn_bright.setValue(getattr(self, "auto_gear", DEFAULT_GEAR))
-        self._bright_timer.start()
+        self._toggle_conn(gear=getattr(self, "auto_gear", DEFAULT_GEAR))
 
     def _on_channel(self) -> None:
         """切换**查看**哪个通道。纯视角动作：不下发、不清屏。
@@ -839,23 +879,24 @@ class OnlineWindow(QtWidgets.QWidget):
 
            设备控制现在归两个地方，各管各的：
              · 开/关某通道  → 工具栏的开关复选框（启动帧 / 停止帧）
-             · 改某通道光强 → 档位框（作用在**当前查看**的那个通道上）
-           这个下拉只决定"下面五张图画谁"，以及"档位框改的是谁"。
+             · 改光强或帧数 → 两个数值框（作用在当前查看的通道上）
         """
         self._view_ch = self.channel()
+        self._refresh_calibration()
         # `c_toi` 的约定是"当前查看通道那条"，切视角时跟着换。
         self.c_toi = self.c_toi_ch[self._view_ch]
-        # 档位框跟着切到该通道自己的档位。
-        # ⚠️ 必须 blockSignals：否则 setValue 会触发防抖定时器，
-        #    把上一个通道的档位当成"改动"下发给新通道 —— 档位按通道生效，
-        #    发错就真的改了它的光强。
-        self.spn_bright.blockSignals(True)
-        self.spn_bright.setValue(self._gear_by_ch.get(self._view_ch,
-                                                      BRIGHTNESS_DEFAULT))
-        self.spn_bright.blockSignals(False)
-        self._bright_timer.stop()        # 丢掉可能排着队的那次下发
+        self._show_channel_settings()
+        self._sync_avg()
         self._refresh_chan_label()
         self._refresh()                  # 立刻换图，不等 10 Hz 的刷新定时器
+
+    def _show_channel_settings(self) -> None:
+        """丢弃待发送的输入。回填控件时不能触发下一次下发。"""
+        self._bright_timer.stop()
+        with QtCore.QSignalBlocker(self.spn_bright), QtCore.QSignalBlocker(self.spn_slot_frames):
+            self.spn_bright.setValue(self._gear_by_ch[self._view_ch])
+            self.spn_slot_frames.setValue(self.slot_frames)
+        self._sync_slot_duration()
 
     def _on_chan_toggle(self, ch: int, on: bool) -> None:
         """某个通道的开/关复选框。
@@ -871,15 +912,15 @@ class OnlineWindow(QtWidgets.QWidget):
             cb.blockSignals(True)
             cb.setChecked(not on)
             cb.blockSignals(False)
-            self.lbl_chan.setText(f"✗ 未连接，通道 {ch} 的{'启动' if on else '停止'}"
-                                  "帧没发出去")
-            self.lbl_chan.setStyleSheet("color:#c33;font-weight:bold")
+            self.lbl_link.setText(f"未连接，通道 {ch} 的{'启动' if on else '停止'}指令未发送")
             return
-        g = self._gear_by_ch.get(ch, BRIGHTNESS_DEFAULT) if on else 0x00
-        self._send_cmd(build_cmd(on, g, ch), g, ch)
+        if ch == self.channel():
+            self._show_channel_settings()
+        g = self._gear_by_ch[ch] if on else 0
+        self._send_cmd(build_cmd(on, g, ch, self._slot_by_ch[ch]))
 
     def _refresh_chan_live(self) -> None:
-        """各通道的**回传**状态条。看的是 byte10，不是复选框。"""
+        """按协议层解析出的通道更新回传状态。"""
         st = getattr(self.worker, "stream", None)
         if st is None:
             self.lbl_chan_live.setText("")
@@ -897,33 +938,45 @@ class OnlineWindow(QtWidgets.QWidget):
         return int(self.cmb_chan.currentData())
 
     def _send_brightness(self) -> None:
-        """下发档位与通道（同一帧：byte5 档位、byte6 通道）。
-
-        在线没有「一次采集」的概念，随时可改。但 G(λ) 是在某个档位、某个探头
-        下标的 —— 换档位后 TOI 是否还成立取决于五路 LED 是否等比例变化
-        （未验证）；换通道则直接换了光学套件，**标定一定不再成立**。
-        所以两者都要清屏、都要轮转归档、都要在界面上留痕。
-        """
+        """光强、档长一起提交到当前查看通道。回车提交时取消延迟重发。"""
+        self._bright_timer.stop()
+        if self._opening:
+            return
         if self.worker is None:
+            self.lbl_link.setText("未连接，光强和帧数未发送")
             return
         g, ch = self.spn_bright.value(), self.channel()
-        self._send_cmd(build_brightness(g, ch), g, ch)
+        self._send_cmd(build_brightness(g, ch, self.spn_slot_frames.value()))
 
-    def _send_cmd(self, frame: bytes, g: int, ch: int) -> None:
+    def _command_written(self, frame: bytes) -> None:
+        if self.sender() is not self.worker:
+            return
+        run, gear, ch = command_fields(frame)
+        action = f"光强 {gear}" if run else "停止"
+        self.lbl_tx.setText(f"已写入 · 通道 {ch} · {action} · {command_slot_frames(frame)} 帧")
+        if ch == self._view_ch:
+            self._sync_avg()
+
+    def _send_cmd(self, frame: bytes) -> None:
         """发一条**已经造好**的指令帧，并走完换档位/换通道的全部善后。
 
         界面驱动的 `_send_brightness` 与两个固定帧按钮共用这一条路，
         否则「按钮发出去的帧」与「界面以为的状态」会分叉。
         """
+        run, g, ch = command_fields(frame)
+        count = command_slot_frames(frame) or self._slot_by_ch[ch]
+        slot_changed = count != self._slot_by_ch[ch]
         prev = getattr(self, "_gear_sent", None)
         prev_ch = getattr(self, "_chan_sent", None)
         self.worker.send(frame)
+        if not self.simulate:
+            self.lbl_tx.setText(f"通道 {ch} 等待写入")
         self._gear_sent, self._chan_sent = g, ch
         # 记住这个通道的档位 —— 切回来时档位框要显示它自己的，
         # 开/关复选框重新勾上时也要用它自己的，而不是别人的。
         # 停止帧（档位写 0）不算"这个通道的档位"，不记。
         gear_was = self._gear_by_ch.get(ch)
-        if frame[4] == CMD_START:
+        if run:
             self._gear_by_ch[ch] = g
         # 清屏还是只断一刀？三种情况要分开 —— 这一条改造前是"一律清屏"，
         # 而那会把别的通道、以及只是停一下再开的通道的历史白白扔掉。
@@ -931,9 +984,14 @@ class OnlineWindow(QtWidgets.QWidget):
         # ⚠️ 只清**这一个通道**。档位是按通道生效的（实测：对 2 号下发
         #    档位 100，1 号的 670/3cm 纹丝不动，693,722 → 674,276；
         #    对 1 号下发才掉到 342,014）。别的通道的光强没变，历史仍然有效。
-        if frame[4] == CMD_START and gear_was is not None and gear_was != g:
-            # 光强真的变了：旧曲线不是同一条件下的，留着会被当成同一条读
+        if slot_changed:
+            self._slot_by_ch[ch] = count
+        if slot_changed or (run and gear_was is not None and gear_was != g):
+            # 档长不同，旧半档、扣暗参考、平均窗和基线都不能沿用。
             self._reset(channels=[ch])
+            if slot_changed and ch == self._view_ch:
+                self._refresh_calibration()
+                self.lbl_avg.setText("速率待测")
         else:
             # 启停：数据本身没问题，只是中间有一段空档。
             # 留着历史、画一道断口 —— 清掉等于把"停之前是什么样"也扔了，
@@ -942,12 +1000,11 @@ class OnlineWindow(QtWidgets.QWidget):
         # 归档同理：换档位或换通道就开新文件，让每个归档文件的头里恰好
         # **一个**档位、**一个**通道。否则文件头记的是开始归档那一刻的值，
         # 中途改了就对不上 —— 而原始帧里**不含档位**（档位只在出站的指令帧里），
-        # 事后无从还原。通道则不同：byte10 是可信的（2026-10-29 实测会回
-        # 0x02），所以通道可以从帧里还原，轮转主要是为了档位。
+        # 事后无从还原。回传通道由协议层从数据帧中解析。
         #
         # ⚠️ 只在**真的变了**时轮转。`_send_brightness` 会被防抖定时器
         #    重复触发（同一档位也会再发一次），不加这个守卫会产生文件碎片。
-        if self.archive is not None and (prev != g or prev_ch != ch):
+        if self.archive is not None and (slot_changed or prev != g or prev_ch != ch):
             self._stop_record()
             self._start_record()
         # 质量层的会话基线也不能跨档位沿用 —— 同样只重置这一个通道的。
@@ -957,36 +1014,23 @@ class OnlineWindow(QtWidgets.QWidget):
         cb = self.chk_ch.get(ch)
         if cb is not None:
             cb.blockSignals(True)
-            cb.setChecked(frame[4] == CMD_START)
+            cb.setChecked(run)
             cb.blockSignals(False)
         self._refresh_chan_label()
 
-    def _send_fixed(self, frame: bytes, g: int, ch: int, name: str) -> None:
-        """固定帧按钮：原样发出这 26 个字节，再把界面调到与之一致。
-
-        ⚠️ 不走「改控件 → 触发下发」那条路：那条路会**重新造帧**，
-           重造出来的 byte4 恒为启动 —— 关闭帧会当场变回启动帧。
-        """
+    def _shortcut(self, ch: int, on: bool, name: str) -> None:
+        """快捷按钮切换到目标组，复用开关的发帧逻辑。"""
         if self.worker is None:
-            self.lbl_chan.setText(f"✗ 未连接，「{name}」没发出去")
-            self.lbl_chan.setStyleSheet("color:#c33;font-weight:bold")
+            self.lbl_link.setText(f"未连接，「{name}」未发送")
             return
-        self.spn_bright.blockSignals(True)
-        self.spn_bright.setValue(g)
-        self.spn_bright.blockSignals(False)
-        i = self.cmb_chan.findData(ch)
-        if i >= 0:
-            self.cmb_chan.blockSignals(True)
-            self.cmb_chan.setCurrentIndex(i)
-            self.cmb_chan.blockSignals(False)
-        # 控件先调好再发 —— _send_cmd 末尾的 _refresh_chan_label 读的是控件。
-        self._send_cmd(frame, g, ch)
+        self.cmb_chan.setCurrentIndex(self.cmb_chan.findData(ch))
+        self._on_chan_toggle(ch, on)
 
     def _on_cmd_start_ch2(self) -> None:
-        self._send_fixed(CMD_START_CH2, 0x64, 0x02, "启动通道2")
+        self._shortcut(2, True, "启动通道2")
 
     def _on_cmd_stop_ch1(self) -> None:
-        self._send_fixed(CMD_STOP_CH1, 0x00, 0x01, "关闭通道一")
+        self._shortcut(1, False, "关闭通道一")
 
     def _chan_counts(self) -> tuple[int, int]:
         """(当前查看通道收到的帧数, 其他通道收到的帧数)。
@@ -1001,6 +1045,30 @@ class OnlineWindow(QtWidgets.QWidget):
                     if c != self._view_ch)
         return mine, other
 
+    def _refresh_calibration(self):
+        cal = self._cal_for(self._view_ch)
+        text, ok = cal.banner()
+        if not self.simulate:
+            text += f"　｜ 每档 {self.slot_frames} 帧，" + burst_description(self.slot_frames)
+            text += "　｜ 实验模式 · 按组均值判削顶" if self.mean_clip else "　｜ 严格模式 · 按原始帧判削顶"
+            if cal.calibrated and cal.doc.get("burst_method") != burst_method(self.slot_frames):
+                text += "。标定文件未确认使用同一处理方法，TOI 可能偏移，建议重新标定。"
+                ok = False
+            elif cal.calibrated and cal.doc.get("calibration_cycle_method") != CYCLE_METHOD:
+                text += "。标定未确认采用同样的时间戳和轮次处理。"
+                ok = False
+        cfg = [flag.text for flag in self.quality.config_flags()
+               if flag.code != "kb_uncalibrated"]
+        if cfg:
+            text += "　｜ " + "；".join(cfg)
+        self.lbl_cal.setText(text)
+        self.lbl_cal.setStyleSheet(
+            "padding:7px;border-radius:4px;"
+            + ("background:#e4f7ee;color:#0d6e4b;border:1px solid #1baf7a"
+               if ok else
+               "background:#fdf3e3;color:#8a5a00;border:1px solid #e0a94f;"
+               "font-weight:bold"))
+
     def _refresh_chan_label(self) -> None:
         """通道状态。先报「收没收到」，再报标定是否适用 —— 前者更要紧。"""
         ch = self.channel()
@@ -1011,26 +1079,15 @@ class OnlineWindow(QtWidgets.QWidget):
                 f"✗ 通道 {ch} 无数据：收到 {other} 帧，"
                 f"都标着通道 {seen} —— 该通道没有回传")
             self.lbl_chan.setStyleSheet("color:#c33;font-weight:bold")
+            self.lbl_chan.show()
             return
-        # ⚠️ 这里**不再**报「另有 N 帧属其他通道」。多通道同采是正常工况，
-        #    `other` 恒大于 0，那条提示会把下面的标定警告永远挡住 ——
-        #    而标定警告是真要紧的那条。别的通道开没开，看工具栏的 ●1 ●2。
-        #
-        # 标定是按某一路探头标的，换通道后 G(λ) 不再成立 —— 必须显形。
-        # 2026-10-29 起四个通道共用 1 号的标定（用户决定），所以非 1 号通道
-        # 屏上那个 TOI 是拿别人的 G(λ) 算出来的，**绝对值不可信**。
-        # 这比「没有数据」更隐蔽：没数据看得见，算错的数看不见。
-        #
-        # ⚠️ 2026-11-04：这里原先写的是 `CHANNEL_MIN`。它恒等于 1，与
-        #    `CAL_CHANNEL` 今天同值，所以行为一直是对的 —— 但语义不同：
-        #    `CHANNEL_MIN` 是**协议允许的最小通道号**，`CAL_CHANNEL` 是
-        #    **这份标定按哪个通道标的**。把 CAL_CHANNEL 改成 2，旧写法会
-        #    继续放过通道 1 而警告通道 2，正好警告反。改为取同一个源头。
-        cal_ch = int(CAL.CAL_CHANNEL)
-        self.lbl_chan.setText(
-            "" if ch == cal_ch
-            else f"⚠ 通道 {ch}：标定 {self.cal.doc.get('version', '?')} "
-                 f"是按通道 {cal_ch} 标的，绝对值不可信（相对变化仍可看）")
+        warning = ""
+        if ch not in self.calibrations:
+            warning = (f"⚠ 通道 {ch} 共用通道 {self.cal.channel} 的旧标定，仅供趋势参考"
+                       if self._share_legacy and self.cal.calibrated else
+                       f"⚠ 通道 {ch} 无对应标定，按 G=0 运行")
+        self.lbl_chan.setText(warning)
+        self.lbl_chan.setVisible(bool(warning))
         self.lbl_chan.setStyleSheet("color:#8a5a00")
 
     # ------------------------------------------------------------------
@@ -1043,11 +1100,22 @@ class OnlineWindow(QtWidgets.QWidget):
         try:
             kw = {} if self.archive_dir is None else {
                 "directory": self.archive_dir}
+            # 保留单值字段供旧版读取，另存每通道快照，便于回放不同档长。
+            sent_ch = getattr(self, "_chan_sent", None)
+            count = self._slot_by_ch[sent_ch or self._view_ch]
+            slots = {str(ch): n for ch, n in self._slot_by_ch.items()}
             self.archive = RawArchive(**kw, meta={
                 "source": "online.py",
-                "cycle_method": CYCLE_METHOD,
+                "cycle_method": MEAN_CLIP_CYCLE_METHOD if self.mean_clip else CYCLE_METHOD,
+                "clip_policy": "group_mean" if self.mean_clip else "raw",
+                "include_clipped_in_derived": self.mean_clip,
                 "avg_cycles_at_start": self.spn_avg.value(),
-                "burst_method": None if self.simulate else BURST_METHOD,
+                "burst_method": None if self.simulate else burst_method(count),
+                **({} if self.simulate else {
+                    "slot_frames": count,
+                    "slot_frames_by_channel": slots,
+                    "burst_method_by_channel": {ch: burst_method(n) for ch, n in slots.items()},
+                }),
                 "simulate": bool(self.simulate),
                 "port": "SIM" if self.simulate else self.cmb_port.currentData(),
                 "baud": None if self.simulate else self.cmb_baud.currentText(),
@@ -1056,11 +1124,13 @@ class OnlineWindow(QtWidgets.QWidget):
                 #    被下面的 except 吞掉 → 归档静默不启动。
                 "gear": getattr(self, "_gear_sent", None),
                 # 这里记的是我们**下发**的通道号 —— 名字带 _sent 就是这个意思。
-                # 实际有哪些通道在回传，要从帧的 byte10 看（已证实可信），
+                # 实际回传通道由协议层从数据帧解析，
                 # 读归档时用 archive.replay_channels()。两者可能不一致：
                 # 下发了不等于设备开了，而且通道是累加的（开 2 号时 1 号还在）。
-                "channel_sent": getattr(self, "_chan_sent", None),
+                "channel_sent": sent_ch,
                 "cal": self.cal.doc.get("version", "none"),
+                "cal_by_channel": {str(ch): c.doc.get("created") for ch, c in self.calibrations.items()},
+                "shared_legacy_cal": self._share_legacy,
                 "wavelengths_active_nm": self.cal.wavelengths_nm.tolist(),
                 "rho_cm": [float(r) for r in RHO],
             })
@@ -1077,16 +1147,36 @@ class OnlineWindow(QtWidgets.QWidget):
 
     def _toggle_record(self, on: bool) -> None:
         if on:
-            if self.worker is not None:
+            if self.worker is not None and not self._opening:
                 self._start_record()
         else:
             self._stop_record()
 
-    def _toggle_conn(self) -> None:
+    def _set_opening(self, opening: bool) -> None:
+        self._opening = opening
+        self.spn_slot_frames.setEnabled(not opening and not self.simulate)
+        for control in (self.cmb_chan, self.spn_bright, *self.chk_ch.values(),
+                        self.btn_cmd_ch2, self.btn_cmd_stop):
+            control.setEnabled(not opening)
+
+    def _disconnect(self) -> None:
+        self._bright_timer.stop()
+        worker, self.worker = self.worker, None
+        if worker is not None:
+            worker.stop()
+        self._stop_record()
+        self._set_opening(False)
+        self.btn_conn.setText("连接")
+        self.lbl_tx.clear()
+        self.lbl_chan_live.clear()
+        self._fps = 0.0
+        self._sync_avg()
+        self.lbl_link.setText("未连接")
+
+    def _toggle_conn(self, *, gear: int = DEFAULT_GEAR) -> None:
+        self._bright_timer.stop()
         if self.worker is not None:
-            self.worker.stop(); self.worker = None
-            self._stop_record()
-            self.btn_conn.setText("连接"); self.lbl_link.setText("未连接")
+            self._disconnect()
             return
         if self.simulate:
             self.worker = SimWorker()
@@ -1095,19 +1185,58 @@ class OnlineWindow(QtWidgets.QWidget):
             if not port:
                 QtWidgets.QMessageBox.warning(self, "无串口", "没有可用串口。")
                 return
-            self.worker = SerialWorker(port, int(self.cmb_baud.currentText()))
+            try:
+                baud = int(self.cmb_baud.currentText())
+            except ValueError:
+                QtWidgets.QMessageBox.warning(self, "波特率", "波特率必须是整数。")
+                return
+            self.worker = SerialWorker(port, baud)
+            # 仅预设接收端的检查长度。实际只向当前通道发一条启动指令。
+            for ch in self.chk_ch:
+                self.worker.stream.set_slot_frames(ch, self._default_slot)
+            self.worker.commandWritten.connect(self._command_written)
+            self.lbl_link.setText(f"正在打开 {port}")
+        self._startup_gear = gear
+        self._set_opening(True)
         self.worker.framesReady.connect(self._on_frames)
-        self.worker.statusMsg.connect(self.lbl_link.setText)
+        self.worker.statusMsg.connect(self._serial_status)
         self.worker.failed.connect(self._on_failed)
-        self.worker.start()
         self.btn_conn.setText("断开")
+        self.worker.start()
+
+    def _serial_status(self, message: str) -> None:
+        if self.worker is None or self.sender() is not self.worker:
+            return
+        self.lbl_link.setText(message)
+        if not self._opening or not (self.simulate or message.startswith("已连接")):
+            return
+        self._set_opening(False)
+        # 新连接不能沿用上次的半档、暗参考、平均窗或基线。
+        self._slot_by_ch = dict.fromkeys(CHANNELS_ALL, self._default_slot)
+        self._reset()
+        self.tb.t = self.tb.t0 = None
+        self._frames = self._last_frames = self._fps = 0
+        for pipe in self.pipes.values():
+            pipe.n_frames = 0
+            pipe.quality.reset()
+        self._chan_sent = self._gear_sent = None
+        if not self.simulate:
+            for ch, cb in self.chk_ch.items():
+                self._gear_by_ch[ch] = DEFAULT_GEAR
+                with QtCore.QSignalBlocker(cb):
+                    cb.setChecked(ch == self.channel())
+            self._gear_by_ch[self._view_ch] = self._startup_gear
+            self._show_channel_settings()
+            self._refresh_calibration()
+            self._sync_avg()
+            self._send_brightness()
         self._start_record()
 
     def _on_failed(self, msg: str) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
+        self._disconnect()
         QtWidgets.QMessageBox.critical(self, "串口错误", msg)
-        if self.worker is not None:
-            self.worker.stop(); self.worker = None
-        self.btn_conn.setText("连接")
 
     def _tick_rate(self) -> None:
         if self.worker is None:
@@ -1116,8 +1245,10 @@ class OnlineWindow(QtWidgets.QWidget):
         self._last_frames = self._frames
         self._fps = float(fps)
         na = self._n_active()
+        cps = self._cycles_per_s()
+        rate = f"{cps:.2f} 周期/s" if cps else "周期待测"
         self.lbl_link.setText(
-            f"{fps} 帧/s（{self._cycles_per_s():.2f} 周期/s"
+            f"{fps} 帧/s（{rate}"
             + (f"，{na} 通道" if na > 1 else "") + "）")
         self._refresh_chan_live()
         self._sync_avg()
@@ -1142,7 +1273,9 @@ class OnlineWindow(QtWidgets.QWidget):
         # 清屏连基线、AUC 一起清 —— 旧基线对应的是已经被清掉的那段数据。
         # 自动基线从「等待稳定」重新开始。
         for ch in targets:
-            self._pipe_for(ch).reset()
+            pipe = self._pipe_for(ch)
+            pipe.slot_frames = self._slot_by_ch[ch]
+            pipe.reset()
         # 下面这些画的是**当前在看的那个通道**。只有它被清了才该抹掉，
         # 否则在看 1 号、改了 2 号的档位，1 号的曲线会被无故清空。
         if self._view_ch in targets:
@@ -1187,6 +1320,8 @@ class OnlineWindow(QtWidgets.QWidget):
         按扫描编号对齐反演用的全部组合，缺档则丢弃该轮；未参与反演的
         波长不参与跨周期筛选。原始归档保留全部数据。
         """
+        if self.sender() is not None and self.sender() is not self.worker:
+            return  # 断开后仍在 Qt 队列中的旧批次不能进入新会话。
         # ⚠️ 先归档再处理：存的必须是**未经任何加工**的原始帧。
         #    归档失败只计数，绝不中断测量（RawArchive.write 内部吞异常）。
         if self.archive is not None:
@@ -1199,7 +1334,7 @@ class OnlineWindow(QtWidgets.QWidget):
         want = self.channel()
         for f in frames:
             self._frames += int(f.raw_primary)
-            # ⚠️ **通道以回传为准**：只认数据帧自己标的 byte10，不认我们
+            # ⚠️ **通道以回传为准**：只认数据帧解析出的通道，不认我们
             #    下发了什么 —— 下发了不等于设备开了。
             #
             # 2026-10-29 起**每个回传过的通道各建一条流水线**，一起算。
@@ -1212,9 +1347,9 @@ class OnlineWindow(QtWidgets.QWidget):
             # 会把"刚才看别的通道时收的帧"算到现在这个头上。
             # 权威数字是各条流水线自己的 `n_frames`，见 `_chan_counts`。
             if f.channel != want:
-                self._n_chan_bad += 1
+                self._n_chan_bad += int(f.raw_primary)
             else:
-                self._n_chan_ok += 1
+                self._n_chan_ok += int(f.raw_primary)
             if f.channel < CHANNEL_MIN or f.channel > CHANNEL_MAX:
                 continue              # 协议范围外的通道号：帧本身有问题
             pipe = self._pipe_for(f.channel)
@@ -1256,8 +1391,7 @@ class OnlineWindow(QtWidgets.QWidget):
 
     def _on_auc_reset(self) -> None:
         for p in self.pipes.values():
-            p.bl.reset_auc()
-            p.break_auc_line()      # 复位前后不是同一笔账，曲线断开
+            p.reset_auc()
 
     def _on_mark(self) -> None:
         """事件标记：画竖线，并写进归档旁的 .events.csv。"""
@@ -1337,7 +1471,10 @@ class OnlineWindow(QtWidgets.QWidget):
         sub = f"共同有效 {self.last_n}/{self.last_window} 周期"
         if not np.isfinite(res.toi):
             sub = "TOI 无效　｜ " + sub
-        if not self.cal.kb_set:
+        elif self.pipe.untrusted_toi:
+            sub = (f"实验 TOI 不可信 · 窗内原始削顶 {self.pipe.last_raw_clipped / self.pipe.last_raw_samples:.2%}"
+                   f"　｜ 采用 {self.last_n}/{self.last_window} 周期，派生量仅供试算")
+        if not self._cal_for(self._view_ch).kb_set and not self.pipe.untrusted_toi:
             sub += "　｜ k/b 未标定 → 看趋势，不是绝对值"
         if self.bl.baseline is None:
             st = self.bl.state
@@ -1348,11 +1485,16 @@ class OnlineWindow(QtWidgets.QWidget):
             sub += "　｜ ⚠ 上一轮不完整，保留上次结果。请检查 " + "、".join(self._starved)
         # ⚠️ 用 summarize 而不是直接拼 res.flags：
         #    它会滤掉常驻配置项与 SEV_INFO，避免告警疲劳把真异常淹没。
-        qs = summarize(self.last_qflags)
+        flags = self.last_qflags
+        # 受影响时把原始削顶率放在首行，较长的探测器清单放入悬停详情。
+        if self.pipe.untrusted_toi and np.isfinite(res.toi):
+            flags = [q for q in flags if q.code != "adc_clip"]
+        self.lbl_sub.setToolTip(summarize(self.last_qflags))
+        qs = summarize(flags)
         if qs:
             sub += "　｜ " + qs
         self.lbl_sub.setText(sub)
-        self.lbl_sub.setStyleSheet("color:#c33" if (qs or self._starved)
+        self.lbl_sub.setStyleSheet("color:#c33" if (qs or self._starved or self.pipe.untrusted_toi)
                                    else "color:#666")
 
         for j in range(len(self.cal.wavelengths_nm)):
@@ -1398,13 +1540,18 @@ class OnlineWindow(QtWidgets.QWidget):
             p = self.pipes.get(c)
             if p is None or not p.t_hist:
                 cur.setData([], [])
+                if self.mean_clip:
+                    self.c_clip_ch[c].setData([], [])
                 continue
             n = min(len(p.t_hist), len(p.toi_hist))
             # connect="finite"：通道停一下再开会在历史里留一个 NaN，
             # 直连会画出一条横跨空档的假斜线。
-            cur.setData(np.fromiter(p.t_hist, float, len(p.t_hist))[:n],
-                        np.fromiter(p.toi_hist, float, len(p.toi_hist))[:n],
-                        connect="finite")
+            times = np.fromiter(p.t_hist, float, len(p.t_hist))[:n]
+            toi = np.fromiter(p.toi_hist, float, len(p.toi_hist))[:n]
+            cur.setData(times, toi, connect="finite")
+            if self.mean_clip:
+                marked = np.asarray(p.untrusted_hist, dtype=bool)[:n]
+                self.c_clip_ch[c].setData(times[marked], toi[marked])
 
     def _blank_readouts(self) -> None:
         """把「当前查看通道」的读数全部抹成「—」。
@@ -1421,6 +1568,7 @@ class OnlineWindow(QtWidgets.QWidget):
         for lab in self.cells.values():
             lab.setText("—")
         self.lbl_sub.setText("")
+        self.lbl_sub.setToolTip("")
         self.tbl.clearContents()
         for c in (self.c_thi, self.c_auc, self.c_bl_line, self.c_auc_line,
                   *self.c_rel.values(), *self.c_mua.values()):
@@ -1521,6 +1669,9 @@ class OnlineWindow(QtWidgets.QWidget):
             color = "#c33" if warn else "#1a7f5a"
         # 实时的信号稳定性 —— 判据是指示灯，这里就是那盏灯。
         # 与基线上的标记分开：基线记的是「设定那一刻」，这里是「此刻」。
+        if self.pipe.baseline_has_clipping:
+            txt += "　｜ 基线含削顶数据，相对量仅供试算"
+            color = "#c33"
         if st.phase == self.bl.SET or st.n_have:
             if not st.gate_ready:
                 txt += f"　｜ 信号：攒满 {SETTLE_WIN_S:.0f}s 才能判"
@@ -1541,8 +1692,11 @@ class OnlineWindow(QtWidgets.QWidget):
             self.spn_bl_toi.setValue(b.toi)        # 基线换了 → 框里预填新值
             self._bl_shown = b
         thr = auc.threshold
-        self.lbl_auc.setText("警戒线：待基线" if thr is None else
-                             f"警戒线 {thr:.1f}%（参考 {auc.ref_toi:.1f}）")
+        auc_text = "警戒线：待基线" if thr is None else f"警戒线 {thr:.1f}%（参考 {auc.ref_toi:.1f}）"
+        if self.pipe.auc_has_clipping:
+            auc_text += "　｜ AUC 含削顶试算值"
+        self.lbl_auc.setText(auc_text)
+        self.lbl_auc.setStyleSheet("color:#c33" if self.pipe.auc_has_clipping else "")
 
     def _refresh_derived(self) -> None:
         """刷新相对量与 AUC 曲线。没有基线时在图里说明在等什么。"""
@@ -1551,6 +1705,8 @@ class OnlineWindow(QtWidgets.QWidget):
             st = self.bl.state
             head = f"正在采集基线　{st.n_have}/{st.n_need}"
             tail = "保持探头不动"
+            if self.pipe.baseline_has_clipping:
+                tail = "基线含原始削顶数据，仅供试算"
             (x0, x1), (y0, y1) = self.p_rel.viewRange()
             self.txt_rel.setPos((x0 + x1) / 2, (y0 + y1) / 2)
             self.txt_rel.setHtml(
@@ -1576,9 +1732,7 @@ class OnlineWindow(QtWidgets.QWidget):
                 connect="finite")
 
     def closeEvent(self, e) -> None:                             # noqa: N802
-        if self.worker is not None:
-            self.worker.stop()
-        self._stop_record()          # 关窗也要把归档文件正常收尾
+        self._disconnect()
         e.accept()
 
 
@@ -1610,10 +1764,11 @@ _install_forwarding(OnlineWindow)
 # ---------------------------------------------------------------------------
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="在线 SRS —— 实时 TOI")
-    ap.add_argument("--cal", default=DEFAULT_CAL,
-                    help=f"标定文件（run_srs_v1.py --emit-cal 产出）。"
-                         f"默认 {DEFAULT_CAL}；传 none 则不加载（G=0）")
+    ap.add_argument("--cal", action="append", metavar="PATH",
+                    help=f"标定 JSON，可重复给出不同通道的文件。默认 {DEFAULT_CAL}，none 表示 G=0")
     ap.add_argument("--simulate", action="store_true", help="无硬件排练")
+    ap.add_argument("--strict-clipping", action="store_true",
+                    help="取样段任一原始帧削顶即排除整轮。默认按组均值判定，仅供实验")
     ap.add_argument("--archive-dir", default=None,
                     help="原始归档落点，默认 srs_cal/原始归档/")
     ap.add_argument("--no-archive", action="store_true",
@@ -1622,41 +1777,40 @@ def main(argv=None) -> int:
                     help=f"启动时自动连的串口，默认 {DEFAULT_PORT}")
     ap.add_argument("--gear", type=int, default=DEFAULT_GEAR,
                     help=f"启动时下发的光源档位，默认 {DEFAULT_GEAR}")
+    ap.add_argument("--slot-frames", type=int, default=DEFAULT_SLOT_FRAMES,
+                    help=f"连接时每档帧数，默认 {DEFAULT_SLOT_FRAMES}，连接后可按通道修改")
     ap.add_argument("--no-autostart", action="store_true",
                     help="不自动连口、不自动下发档位")
     a = ap.parse_args(argv)
 
-    cal = Calibration(wavelengths_nm=DEFAULT_WAVELENGTHS_NM)
-    if a.cal and a.cal.lower() == "none":
-        a.cal = None
-    if a.cal and not (CAL_DIR / a.cal).exists() and not Path(a.cal).exists() \
-            and a.cal == DEFAULT_CAL:
-        # 默认文件不在 —— 不要静默改用别的版本，说清楚再退回 G=0。
-        have = sorted(p.name for p in CAL_DIR.glob("*.json"))
-        print(f"⚠ 默认标定 {DEFAULT_CAL} 不存在于 {CAL_DIR}")
-        print(f"  现有：{have if have else '（空）'}")
-        print(f"  用 --cal <文件名> 指定，或改 online.py 的 DEFAULT_CAL")
-        a.cal = None
-    if a.cal:
-        p = Path(a.cal)
-        if not p.is_absolute() and not p.exists():
-            # 相对路径依次试：当前目录（符合直觉）→ 标定参数/ → srs_cal/。
-            # 只给文件名就能用，不必关心在哪个目录下启动。
-            for cand in (CAL_DIR / p, _HERE / p):
-                if cand.exists():
-                    p = cand
-                    break
-            else:
-                p = CAL_DIR / p          # 都不存在时，报错信息指向标定参数/
-        cal = Calibration.load(p)
-        print(f"已加载标定：{p}")
-        for c in cal.doc.get("caveats", []):
-            print(f"  ⚠ {c}")
-    else:
-        print("⚠ 未指定 --cal：G(λ)=0、暗电平=0，读数只能看相对变化。")
-
-    app = QtWidgets.QApplication(sys.argv if argv is None else [])
-    win = OnlineWindow(cal, simulate=a.simulate, archive_dir=a.archive_dir)
+    paths = a.cal or [DEFAULT_CAL]
+    if not a.cal and not (CAL_DIR / DEFAULT_CAL).exists() and not Path(DEFAULT_CAL).exists():
+        print(f"⚠ 找不到默认文件 {DEFAULT_CAL}，按未标定运行")
+        paths = ["none"]
+    loaded = []
+    try:
+        validate_slot_frames(a.slot_frames)
+        for name in paths:
+            if name.lower() == "none":
+                if len(paths) != 1:
+                    raise ValueError("不能同时指定 none 和标定文件")
+                loaded.append(Calibration(wavelengths_nm=DEFAULT_WAVELENGTHS_NM))
+                print("⚠ 未加载标定，G=0")
+                break
+            path = Path(name)
+            if not path.is_absolute() and not path.exists():
+                path = next((p for p in (CAL_DIR / name, _HERE / name) if p.exists()), CAL_DIR / name)
+            cal = Calibration.load(path)
+            loaded.append(cal)
+            print(f"通道 {cal.channel} 已加载标定 {path}")
+            for message in cal.doc.get("caveats", []):
+                print(f"  ⚠ {message}")
+        app = QtWidgets.QApplication(sys.argv if argv is None else [])
+        win = OnlineWindow(loaded[0], simulate=a.simulate, archive_dir=a.archive_dir,
+                           extra_calibrations=loaded[1:], slot_frames=a.slot_frames,
+                           mean_clip=not a.strict_clipping)
+    except (OSError, ValueError, TypeError) as exc:
+        ap.error(str(exc))
     win.auto_port, win.auto_gear = a.port, a.gear
     if a.no_archive:
         win.chk_rec.setChecked(False)

@@ -2,9 +2,8 @@
 """原始帧查看器 —— 按协议字段分段显示每一帧的 26 字节。
 
 两个用途：
-  ① 现场核协议。字段分段 + 校验结果 + 保留区是否全零，一眼能看出设备
-     是不是按我们反推的格式在发。保留区如果不是全零，说明里面还有东西，
-     或者协议改过了 —— 这一条值得盯着。
+  ① 按对应协议显示通过解析的帧。grouped 格式中，非零保留区、
+     错误的符号扩展等非法帧在协议层已被丢弃，链路栏统计丢弃字节。
   ② 导出原始帧做噪声频谱。目前只存每组合的均值/标准差，看不出噪声是
      白噪声、50Hz 工频还是慢漂移。勾上「记录到文件」把逐帧值存下来，
      才能做频谱，把 `fig_noise.py` 的 (b) 格从排除法变成直接认人。
@@ -19,8 +18,11 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from srs_cal.protocol import (CHANNEL_MAX, CHANNEL_MIN, FRAME_LEN, checksum,
-                              split_fields)
+from srs_cal.protocol import (
+    CHANNEL_MAX, CHANNEL_MIN, DEFAULT_WIRE_FORMAT, DISTANCES_CM, FRAME_LEN,
+    WIRE_LEGACY, data_frame_description,
+    WAVELENGTHS_NM, split_fields,
+)
 
 MONO = "Consolas, 'Courier New', monospace"
 MAX_ROWS = 400                      # 表里最多显示多少行
@@ -31,7 +33,7 @@ class RawFrameViewer(QtWidgets.QDialog):
     """从父窗口的环形缓冲里取帧显示。自身不碰串口。"""
 
     HEADERS = ["#", "时间", "波长", "距离", "ADC(hex)", "ADC(十进制)",
-               "通道", "校验", "保留区", "完整 26 字节（按字段分段）"]
+               "通道", "校验", "保留区", f"完整 {FRAME_LEN} 字节（按字段分段）"]
 
     def __init__(self, parent, buf: deque) -> None:
         super().__init__(parent)
@@ -47,7 +49,7 @@ class RawFrameViewer(QtWidgets.QDialog):
         self._timer.start(int(1000 / REFRESH_HZ))
 
     def _build(self) -> None:
-        self.setWindowTitle("原始帧 —— 26 字节")
+        self.setWindowTitle(f"原始帧 —— {FRAME_LEN} 字节")
         self.resize(1180, 620)
         v = QtWidgets.QVBoxLayout(self)
 
@@ -57,11 +59,10 @@ class RawFrameViewer(QtWidgets.QDialog):
         self.btn_pause.toggled.connect(self._on_pause)
         self.cmb_wl = QtWidgets.QComboBox(); self.cmb_wl.addItem("全部波长", None)
         self.cmb_rho = QtWidgets.QComboBox(); self.cmb_rho.addItem("全部距离", None)
-        from srs_cal.protocol import DISTANCE_BY_CODE, WAVELENGTH_BY_CODE
-        for c in sorted(WAVELENGTH_BY_CODE):
-            self.cmb_wl.addItem(f"{WAVELENGTH_BY_CODE[c]:.0f} nm", WAVELENGTH_BY_CODE[c])
-        for c in sorted(DISTANCE_BY_CODE):
-            self.cmb_rho.addItem(f"{DISTANCE_BY_CODE[c]:.0f} cm", DISTANCE_BY_CODE[c])
+        for wl in WAVELENGTHS_NM:
+            self.cmb_wl.addItem(f"{wl:.0f} nm", wl)
+        for rho in DISTANCES_CM:
+            self.cmb_rho.addItem(f"{rho:.0f} cm", rho)
         self.chk_bad = QtWidgets.QCheckBox("只看异常帧")
         self.chk_log = QtWidgets.QCheckBox("记录原始帧到文件（供频谱分析）")
         self.chk_log.toggled.connect(self._on_log)
@@ -85,16 +86,9 @@ class RawFrameViewer(QtWidgets.QDialog):
         h.setSectionResizeMode(len(self.HEADERS) - 1, QtWidgets.QHeaderView.Stretch)
         v.addWidget(self.table, 1)
 
-        lg = QtWidgets.QLabel(
-            "<b>字段</b>　"
-            "<span style='color:#888'>55AA</span> 帧头 ｜ "
-            "<span style='color:#888'>1A</span> 长度 ｜ "
-            "<span style='color:#888'>02</span> 类型 ｜ "
-            "<b style='color:#2a78d6'>档码</b> 每6个一通道：灭灯/670/770/810/850/950 ｜ "
-            "<b style='color:#1baf7a'>两路ADC</b> 先远端4cm、后近端3cm ｜ "
-            "<b style='color:#eb6834'>ADC</b> 大端 int32 ｜ "
-            "保留 12B；每物理帧在表中展开为两行 ｜ "
-            "<b>校验</b> = sum(b[2:25]) &amp; 0xFF")
+        self._version = WIRE_LEGACY if getattr(self.parent(), "simulate", False) else DEFAULT_WIRE_FORMAT
+        lg = self._legend = QtWidgets.QLabel(data_frame_description(self._version))
+        lg.setTextFormat(QtCore.Qt.PlainText)
         lg.setWordWrap(True)
         lg.setStyleSheet("background:#f6f6f4;padding:7px;border:1px solid #e3e2dd")
         v.addWidget(lg)
@@ -123,7 +117,7 @@ class RawFrameViewer(QtWidgets.QDialog):
             if self._logfile is not None:
                 self._logfile.close()
                 QtWidgets.QMessageBox.information(
-                    self, "已停止记录", f"共写入 {self._logged:,} 帧。")
+                    self, "已停止记录", f"共写入 {self._logged:,} 条读数。")
             self._logger = self._logfile = None
 
     def _flush_log(self) -> None:
@@ -133,7 +127,7 @@ class RawFrameViewer(QtWidgets.QDialog):
             if seq <= self._last_seq:
                 continue
             self._last_seq = seq
-            ok = checksum(f.raw) == f.raw[FRAME_LEN - 1]
+            ok = f.checksum_ok
             self._logger.writerow([seq, f"{t:.4f}", f"{f.wavelength_nm:.0f}",
                                    f"{f.distance_cm:.0f}", f.adc, f.channel,
                                    int(ok), f.raw.hex().upper()])
@@ -149,13 +143,8 @@ class RawFrameViewer(QtWidgets.QDialog):
             if rho is not None and f.distance_cm != rho:
                 continue
             if self.chk_bad.isChecked():
-                # ⚠️ 2026-10-29 去掉了 `or f.channel != 1`。多通道同采是
-                #    正常工况（实测 byte10 会回 0x02），把 2 号通道的帧算成
-                #    异常帧会让「只看异常」刷满正常数据，真异常就看不见了。
-                #    通道号单独在表里成列显示，不进异常判据。
-                bad = (checksum(f.raw) != f.raw[FRAME_LEN - 1]
-                       or any(f.raw[13 if f.wire_format == "paired" else 11:25])
-                       or f.channel < CHANNEL_MIN or f.channel > CHANNEL_MAX)
+                bad = (not f.checksum_ok or any(f.reserved)
+                       or not CHANNEL_MIN <= f.channel <= CHANNEL_MAX)
                 if not bad:
                     continue
             out.append((seq, t, f))
@@ -167,17 +156,18 @@ class RawFrameViewer(QtWidgets.QDialog):
             self._stat()
             return
         rows = self._visible()
+        if rows and rows[-1][2].wire_format != self._version:
+            self._version = rows[-1][2].wire_format
+            self._legend.setText(data_frame_description(self._version))
         self.table.setRowCount(len(rows))
         mono = QtGui.QFont("Consolas"); mono.setStyleHint(QtGui.QFont.Monospace)
         for r, (seq, t, f) in enumerate(rows):
-            raw = f.raw
-            ok = checksum(raw) == raw[FRAME_LEN - 1]
-            paired = f.wire_format == "paired"
-            resv_zero = not any(raw[13 if paired else 11:25])
-            seg = split_fields(raw, f.wire_format)
-            adc_hex = (raw[5:9] if f.distance_cm == 4.0 else raw[9:13]).hex().upper() if paired else seg[5]
+            ok = f.checksum_ok
+            resv_zero = not any(f.reserved)
+            seg = split_fields(f.raw, f.wire_format)
+            adc_hex = f.adc_bytes.hex().upper()
             cells = [
-                str(seq), f"{t:8.3f}", f"{f.wavelength_nm:.0f}",
+                str(seq), f"{t:8.3f}", "等待" if f.is_waiting else f"{f.wavelength_nm:.0f}",
                 f"{f.distance_cm:.0f}", adc_hex, f"{f.adc:,}", f"{f.channel}",
                 ("OK " if ok else "错 ") + seg[-1],
                 "全零" if resv_zero else "非零!",
@@ -206,8 +196,8 @@ class RawFrameViewer(QtWidgets.QDialog):
 
     def _stat(self) -> None:
         n = len(self.buf)
-        extra = f"　已记录 {self._logged:,} 帧" if self._logger is not None else ""
-        self.lbl_stat.setText(f"缓冲 {n:,} 帧（上限 {self.buf.maxlen:,}）"
+        extra = f"　已记录 {self._logged:,} 条读数" if self._logger is not None else ""
+        self.lbl_stat.setText(f"缓冲 {n:,} 条读数（上限 {self.buf.maxlen:,}）"
                               f"　显示 {self.table.rowCount()} 行{extra}")
 
     def _copy(self) -> None:

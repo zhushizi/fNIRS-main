@@ -4,11 +4,8 @@
 2026-10-29 从 `online.py` 的 `OnlineWindow` 里**原样搬出**，为多通道同时计算
 做准备。改造前这些状态是 25 个散落的 `self.*` 属性，一个窗口只能跟一个通道。
 
-⚠️ **这是搬运，不是改写。** 搬进来的算法、注释、判据一个字没动 ——
-   包括那些记着"为什么不那么做"的注释（它们是这个项目最贵的部分）。
-   验收标准也是按搬运定的：单通道回放改造前后，`toi_hist` / `thi_hist` /
-   `d_hist` / `auc_hist` 必须**逐点逐位相同**，不是"接近"。
-   自检 t21 就在做这件事。
+默认严格剔除取样段有 ADC 削顶的周期。桌面 online 可显式选择按组均值
+判定的实验路径，保留逐帧诊断，并标记使用了原始削顶数据的基线和积分。
 
 分工：
     ChannelPipeline   一个通道的测量态与算法。不碰界面、不碰串口。
@@ -23,6 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from srs_cal.darksub import DarkSubtractor
+from srs_cal.protocol import SAMPLES_PER_SLOT
 from srs_cal.quality import Flag, KIND_DATA, QualityMonitor, SEV_FAIL, SEV_WARN
 from srs_cal.robust import aggregate_cycles, BurstAggregator
 
@@ -56,19 +54,108 @@ class TimeBase:
         return self.t - self.t0
 
 
-class ChannelPipeline:
-    """一个采集通道的完整测量链。
+class CycleAssembler:
+    """按两次全灭间的扫描号收齐两端。输入已经合成的档，不接受等待帧。"""
 
-    `geom` 是这个通道的几何+标定。⚠️ 2026-10-29 起四个通道**共用 1 号通道的
-    标定**（用户决定：先不等每通道各标一份）。后果：非 1 号通道的 TOI
-    **绝对值不可信**，只能看相对变化 —— 这一条必须在界面上显形，
-    见 `OnlineWindow._refresh_chan_label`。
-    """
+    def __init__(self, wl, rho, *, dark_win_len=600, on_gap=lambda: None, mean_clip=False):
+        self._rho = list(rho)
+        self._keys = [(w, r) for w in wl for r in self._rho]
+        self.on_gap = on_gap
+        self.cycle_dark = {}
+        self.dark_win = {r: deque(maxlen=dark_win_len) for r in self._rho}
+        self._darksub = DarkSubtractor()
+        self._left_id = {r: None for r in self._rho}
+        self._mean_clip = mean_clip
+        self._slots = {r: [] for r in self._rho}
+        self.last_slots = ()
+        self._closed = {}
+        self.n_incomplete_cycles = 0
+        self._no_dark = 0
+        self._starved = []
+
+    def feed(self, f):
+        """用相邻两次灭灯解析中间的信号，按扫描编号合并两端，防止缺档后错位。"""
+        rho = f.distance_cm
+        if rho not in self._left_id:
+            return
+        prev = self._left_id[rho]
+        slots = self._slots[rho]
+        if not f.is_dark:
+            if f.key not in self._keys:
+                return
+            if prev is None or (f.cycle_id >= 0 and f.cycle_id != prev):
+                self._no_dark += 1
+                if prev is not None:
+                    self._starved = ["灭灯档"]
+                    self.on_gap()
+                return
+            slots.append(f)
+            self._darksub.feed_signal(f.wavelength_nm, rho, f.t_host, float(f.adc))
+            return
+
+        # 真实串口、自检和模拟器均由 FrameStream 编号。手工输入未编号帧时按暗档计数。
+        cid = f.cycle_id if f.cycle_id >= 0 else (0 if prev is None else prev + 1)
+        self._left_id[rho] = cid
+        self.cycle_dark[rho] = float(f.adc)
+        self.dark_win[rho].append(float(f.adc))
+        rows = self._darksub.feed_dark(rho, f.t_host, float(f.adc))
+        # 暗档既是上一轮右端点，也是下一轮左端点。削顶信息跟随实际用到的轮次。
+        self._slots[rho] = [f]
+        if prev is None:
+            return
+        if cid != prev + 1:
+            self._no_dark += len(rows)
+            rows = []
+        self._closed[rho] = (cid, rows, slots + [f])
+        if len(self._closed) != len(self._rho):
+            return
+        if any(end != cid for end, _, _ in self._closed.values()):
+            return  # 失步时每端最多暂存一个周期，绝不跨轮拼接。
+        samples = [s for _, batch, _ in self._closed.values() for s in batch]
+        self.last_slots = tuple(s for _, _, batch in self._closed.values() for s in batch)
+        self._closed.clear()
+        net = {(w, r): val for w, r, _, val in samples}
+        if len(samples) != len(self._keys) or len(net) != len(self._keys):
+            self.n_incomplete_cycles += 1
+            self.on_gap()
+            self._starved = [f"{w:g}nm/{r:g}cm" for w, r in self._keys
+                             if (w, r) not in net] or ["重复档"]
+            return
+        self._starved = []
+        clipped = {}
+        for slot in self.last_slots:
+            if not slot.clipped_count:
+                continue
+            # 旧档均值缺少分组信息时保留严格判定。相邻两暗档同键，任一超限都要排除。
+            reject = (slot.clipped_groups if self._mean_clip and slot.clipped_groups is not None
+                      else slot.clipped_after_skip)
+            clipped[slot.key] = clipped.get(slot.key, False) or bool(reject)
+        return net, clipped, samples
+
+
+def aggregate_window(values, clip_flags):
+    """在线滑窗和单次体模采集共用。先剔除取样段削顶轮，再做联合 MAD。"""
+    window = np.asarray(values, dtype=float)
+    eligible = np.array([not any(flags.values()) for flags in clip_flags], dtype=bool)
+    keep = np.zeros(len(window), dtype=bool)
+    if eligible.any():
+        intensity, clean_keep, rejected = aggregate_cycles(window[eligible])
+        keep[eligible] = clean_keep
+    else:
+        intensity, rejected = np.full(window.shape[1:], np.nan), 0
+    return intensity, keep, rejected, int((~eligible).sum())
+
+
+class ChannelPipeline:
+    """一个采集通道的完整测量链。geom 由调用方按采集通道分配。"""
 
     def __init__(self, channel: int, geom, *, wl, rho, need: int,
                  kb_calibrated: bool, timebase: TimeBase,
-                 dark_win_len: int = 600, maxpts: int = 3600) -> None:
+                 dark_win_len: int = 600, maxpts: int = 3600,
+                 slot_frames: int = SAMPLES_PER_SLOT, mean_clip: bool = False) -> None:
         self.channel = int(channel)
+        self.mean_clip = mean_clip
+        self.slot_frames = slot_frames
         self.geom = geom
         self._wl = list(wl)
         self._rho = list(rho)
@@ -98,27 +185,22 @@ class ChannelPipeline:
     # ------------------------------------------------------------------
     def _init_state(self, need: int) -> None:
         self.win = {k: deque(maxlen=need) for k in self._keys}
-        # 逐周期暗时隙。cycle_dark 是本周期的暗值；dark_win 留一段历史，
-        # 用来显示暗电平自己漂多少 —— 它是链路健康度最直接的指标。
-        self.cycle_dark: dict[float, float] = {}
-        # 扣暗器：按时刻在前后两个暗之间插值，而不是减同周期那一个。
-        # 噪声主成分是 0.0868 Hz 的电路/环境干扰（暗时隙里也有），
-        # 而暗与信号在周期内差最多 1.5 s = 47° 相位，逐周期相减消不掉。
-        # 需要等下一轮灭灯。双探测器同帧、单通道、每档 100 帧时每轮约 2.4 秒。
-        # 详见 darksub.py 与 docs/双解码器架构.md §二·十。
-        self._darksub = DarkSubtractor()
-        self._burst = BurstAggregator()
-        self._left_id = {r: None for r in self._rho}
-        self._slot_clips = {r: {} for r in self._rho}
-        self._closed = {}
+        self._cycles = CycleAssembler(self._wl, self._rho, dark_win_len=self._dark_win_len,
+                                      mean_clip=self.mean_clip,
+                                      on_gap=lambda: self.bl.auc.break_interval())
+        self.cycle_dark = self._cycles.cycle_dark
+        self.dark_win = self._cycles.dark_win
+        self._darksub = self._cycles._darksub
+        self._burst = BurstAggregator(slot_frames=self.slot_frames)
         self._clip_win = deque(maxlen=need)
-        self.n_incomplete_cycles = 0
+        self._slot_win = deque(maxlen=need)
+        self.last_raw_clipped = self.last_raw_samples = 0
+        self.untrusted_toi = False
+        self.baseline_has_clipping = False
+        self.auc_has_clipping = False
         self.last_window = 0
         self.last_clipped_cycles = 0
         self.last_keep = np.empty(0, dtype=bool)
-        self.dark_win = {r: deque(maxlen=self._dark_win_len) for r in self._rho}
-        self._no_dark = 0
-        self._starved: list[str] = []
         self.last_rejected = 0       # 单路异常读数数目，整轮保留情况见 last_keep
         self.last_qflags: list = []
         self._derived_err = ""
@@ -144,6 +226,7 @@ class ChannelPipeline:
         self.last_derived = None
         self.t_hist: deque = deque(maxlen=self._maxpts)
         self.toi_hist: deque = deque(maxlen=self._maxpts)
+        self.untrusted_hist: deque = deque(maxlen=self._maxpts)
         # THI 绝对指数（k·tHb，µM）。不依赖基线，与 TOI 同一条时间轴。
         self.thi_hist: deque = deque(maxlen=self._maxpts)
         self.mua_hist: dict = {w: deque(maxlen=self._maxpts)
@@ -163,6 +246,7 @@ class ChannelPipeline:
         self.win = {k: deque(list(self.win.get(k, ()))[-need:], maxlen=need)
                     for k in self._keys}
         self._clip_win = deque(self._clip_win, maxlen=need)
+        self._slot_win = deque(self._slot_win, maxlen=need)
         self._need = need
 
     # ------------------------------------------------------------------
@@ -175,61 +259,23 @@ class ChannelPipeline:
         for sample in self._burst.feed(f):
             self._feed_sample(sample, need)
 
-    def _feed_sample(self, f, need: int) -> None:
-        """用相邻两次灭灯解析中间的信号，按扫描编号合并两端，防止缺档后错位。"""
-        rho = f.distance_cm
-        if rho not in self._left_id:
-            return
-        prev = self._left_id[rho]
-        clips = self._slot_clips[rho]
-        if not f.is_dark:
-            if f.key not in self._keys:
-                return
-            if prev is None or (f.cycle_id >= 0 and f.cycle_id != prev):
-                self._no_dark += 1
-                if prev is not None:
-                    self._starved = ["灭灯档"]
-                    self.bl.auc.break_interval()
-                return
-            if f.clipped_count:
-                clips[f.key] = bool(f.clipped_after_skip)
-            self._darksub.feed_signal(f.wavelength_nm, rho, f.t_host, float(f.adc))
-            return
+    @property
+    def _starved(self):
+        return self._cycles._starved
 
-        # 真实串口、自检和模拟器均由 FrameStream 编号。手工输入未编号帧时按暗档计数。
-        cid = f.cycle_id if f.cycle_id >= 0 else (0 if prev is None else prev + 1)
-        self._left_id[rho] = cid
-        self.cycle_dark[rho] = float(f.adc)
-        self.dark_win[rho].append(float(f.adc))
-        rows = self._darksub.feed_dark(rho, f.t_host, float(f.adc))
-        # 暗档既是上一轮右端点，也是下一轮左端点。削顶信息跟随实际用到的轮次。
-        self._slot_clips[rho] = {}
-        if f.clipped_count:
-            after = bool(f.clipped_after_skip)
-            clips[f.key] = clips.get(f.key, False) or after
-            self._slot_clips[rho][f.key] = after
-        if prev is None:
+    @property
+    def _no_dark(self):
+        return self._cycles._no_dark
+
+    @property
+    def n_incomplete_cycles(self):
+        return self._cycles.n_incomplete_cycles
+
+    def _feed_sample(self, f, need: int) -> None:
+        cycle = self._cycles.feed(f)
+        if cycle is None:
             return
-        if cid != prev + 1:
-            self._no_dark += len(rows)
-            rows = []
-        self._closed[rho] = (cid, rows, clips)
-        if len(self._closed) != len(self._rho):
-            return
-        if any(end != cid for end, _, _ in self._closed.values()):
-            return  # 失步时每端最多暂存一个周期，绝不跨轮拼接。
-        samples = [s for _, batch, _ in self._closed.values() for s in batch]
-        clipped = {key: after for _, _, flags in self._closed.values()
-                   for key, after in flags.items()}
-        self._closed.clear()
-        net = {(w, r): val for w, r, _, val in samples}
-        if len(samples) != len(self._keys) or len(net) != len(self._keys):
-            self.n_incomplete_cycles += 1
-            self.bl.auc.break_interval()
-            self._starved = [f"{w:g}nm/{r:g}cm" for w, r in self._keys
-                             if (w, r) not in net] or ["重复档"]
-            return
-        self._starved = []
+        net, clipped, samples = cycle
         for _, _, t, _ in samples:
             self.tb.mark(t)
         self._push_cycle(net, clipped, need)
@@ -239,27 +285,25 @@ class ChannelPipeline:
         for key in self._keys:
             self.win[key].append(net[key])
         self._clip_win.append(clipped)
+        self._slot_win.append(self._cycles.last_slots)
         if len(self._clip_win) < need:
             return
         # 窗口未满不提前给值；从最近 N 个完整周期筛选，不向更早的历史借样本。
         window = np.array([self.win[k] for k in self._keys], dtype=float).T
-        # 先排除采样段削顶的整轮。包括两侧灭灯档，避免失真数据改变 MAD 的中心和尺度。
-        # 保留窗口中的原位置，不能把更早的样本补进来。
-        eligible = np.array([not any(flags.values()) for flags in self._clip_win])
-        self.last_clipped_cycles = int((~eligible).sum())
-        keep = np.zeros(need, dtype=bool)
-        shape = (len(self._wl), len(self._rho))
-        if eligible.any():
-            I, clean_keep, self.last_rejected = aggregate_cycles(
-                window[eligible].reshape(-1, *shape))
-            keep[eligible] = clean_keep
-        else:
-            I = np.full(shape, np.nan)
-            self.last_rejected = 0
+        I, keep, self.last_rejected, self.last_clipped_cycles = aggregate_window(
+            window.reshape(need, len(self._wl), len(self._rho)), self._clip_win)
         # 尖峰率只统计接受过 MAD 检查的样本，削顶另报。
-        self._last_used = int(eligible.sum()) * len(self._keys) - self.last_rejected
+        self._last_used = (need - self.last_clipped_cycles) * len(self._keys) - self.last_rejected
         self.last_window = need
         self.last_keep = keep
+        # 只标记真正进入反演的轮次。被整轮排除、切换段或监视波长的削顶不污染结果。
+        self.untrusted_toi = self.mean_clip and any(
+            used and any(s.clipped_after_skip for s in slots)
+            for used, slots in zip(keep, self._slot_win))
+        # 每个探测器独立计数，同一暗档用作两轮端点时只计一次。
+        slots = {id(s): s for row in self._slot_win for s in row}.values()
+        self.last_raw_clipped = sum(s.clipped_after_skip for s in slots)
+        self.last_raw_samples = sum(s.used_sample_count or s.sample_count for s in slots)
         self._q_net = dict(zip(self._keys, I.ravel())) if keep.any() else None
         self._q_dark = self.cycle_dark.copy()
         self.invert(I, int(keep.sum()))
@@ -292,9 +336,10 @@ class ChannelPipeline:
             physics_flags=res.flags)   # 现在只含真异常
         clipped = {k for flags in self._clip_win for k in flags}
         if clipped:
-            after_skip = self.last_clipped_cycles > 0
+            after_skip = self.last_raw_clipped > 0
             labels = [f"{w:g}nm/{r:g}cm" if w else f"灭灯/{r:g}cm" for w, r in sorted(clipped)]
-            msg = (f"ADC削顶，已排除 {self.last_clipped_cycles}/{self.last_window} 轮"
+            msg = (f"取样段原始ADC削顶 {self.last_raw_clipped / self.last_raw_samples:.2%}，"
+                   f"已排除 {self.last_clipped_cycles}/{self.last_window} 轮"
                    if after_skip else "仅切换段有ADC削顶")
             self.last_qflags.append(Flag("adc_clip", msg + " " + "、".join(labels),
                                          KIND_DATA, SEV_FAIL if after_skip else SEV_WARN))
@@ -306,6 +351,7 @@ class ChannelPipeline:
             return
         self.t_hist.append(t)
         self.toi_hist.append(res.toi)
+        self.untrusted_hist.append(self.untrusted_toi)
         for j, w in enumerate(self._wl):
             self.mua_hist[w].append(res.mua[j])
         self.thi_hist.append(res.thb_uM)
@@ -321,13 +367,24 @@ class ChannelPipeline:
         整个包在 try 里 —— 这一格坏掉不能影响 TOI。
         """
         try:
+            # 实验模式也由原基线管理器决定是否接纳该点。只给实际收下的基线点留标记。
+            collecting = self.mean_clip and self.bl.baseline is None
+            before = self.bl.state.n_have if collecting else 0
+            had_ref = self.bl.auc.ref_toi is not None
             d = self.bl.push(t, res, I)
+            if collecting:
+                if self.bl.baseline is not None or self.bl.state.n_have > before:
+                    self.baseline_has_clipping |= self.untrusted_toi
+                elif not self.bl.state.n_have:
+                    self.baseline_has_clipping = False
             self.last_derived = d
             if d is not None:
                 self.td_hist.append(t)
                 for k in self.d_hist:
                     self.d_hist[k].append(getattr(d, k))
             if self.bl.auc.ref_toi is not None:
+                # 首次自动继承基线。后续重抓基线不改变 AUC 已有参考值或历史。
+                self.auc_has_clipping |= self.untrusted_toi or (not had_ref and self.baseline_has_clipping)
                 self.ta_hist.append(t)
                 self.auc_hist.append(self.bl.auc.value_min)
         except Exception as e:                               # noqa: BLE001
@@ -368,6 +425,7 @@ class ChannelPipeline:
             return                      # 已经断过了，别连插几道
         self.t_hist.append(self.t_hist[-1])
         self.toi_hist.append(float("nan"))
+        self.untrusted_hist.append(False)
         self.thi_hist.append(float("nan"))
         for d in self.mua_hist.values():
             d.append(float("nan"))
@@ -376,7 +434,13 @@ class ChannelPipeline:
 
     def capture_baseline(self) -> None:
         self.bl.capture()
+        self.baseline_has_clipping = False
         self.last_derived = None
+
+    def reset_auc(self) -> None:
+        self.bl.reset_auc()
+        self.auc_has_clipping = self.bl.baseline is not None and self.baseline_has_clipping
+        self.break_auc_line()
 
     def __repr__(self) -> str:                               # pragma: no cover
         toi = "—" if self.last_res is None else f"{self.last_res.toi:.2f}"

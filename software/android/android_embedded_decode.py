@@ -14,8 +14,7 @@ Java 通过 Chaquopy 调 `dispatch_message()`，传入与现有 Host TCP Protoco
                                           live_analysis_batch
 
 为什么必须改这一处：设备是**连续监护**用的，"采完再算"拿不到实时读数。
-实测解码吞吐 25,969 帧/s，而设备双通道才 15.6 帧/s —— CPU 占用约 0.06%，
-实时完全跑得动。
+当前串口按组号分流，每组档内采样率为 500 Hz。双组共用灭灯时段，各自回传暗帧。
 
 ⚠️ 两条必须在安卓界面上显形的限制，每个包里都带着：
    · `calibrated=false`  —— k/b 未标定，TOI 是**趋势量不是绝对血氧值**
@@ -40,6 +39,7 @@ import traceback
 from typing import Any
 
 from srs_cal.decoder import Decoder
+from srs_cal.protocol import DEFAULT_WIRE_FORMAT
 
 PROTOCOL_VERSION = 1
 MAX_BODY_BYTES = 4 * 1024 * 1024        # 与 Java 侧 HOST_TCP_MAX_BODY_BYTES 一致
@@ -51,7 +51,7 @@ _SERVICE: "EmbeddedDecodeService | None" = None
 class EmbeddedDecodeService:
     """把 `Decoder` 包进现有的 JSON 消息信封里。本类不含任何算法。"""
 
-    def __init__(self, server_id: str = SERVER_ID, *, wire_format: str = "paired") -> None:
+    def __init__(self, server_id: str = SERVER_ID, *, wire_format: str = DEFAULT_WIRE_FORMAT) -> None:
         self.server_id = server_id
         self._seq = 0
         self._hello_ok = False

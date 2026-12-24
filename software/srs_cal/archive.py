@@ -40,8 +40,8 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 
-from srs_cal.protocol import (FRAME_LEN, frames_per_cycle,  # noqa: E402
-                              Frame, FrameStream)
+from srs_cal.protocol import (CHANNELS_ALL, FRAME_LEN, SAMPLES_PER_SLOT, frames_per_cycle,  # noqa: E402
+                              OLD_SAMPLE_RATE_HZ, SAMPLE_RATE_HZ, WIRE_LEGACY, Frame, FrameStream)
 
 MAGIC = "SRSRAW"
 FORMAT_VERSION = 1
@@ -98,6 +98,7 @@ class RawArchive:
         self._opened_at = 0.0               # 当前文件的开启时刻（用于轮转）
         self.enabled = True
         self._wire_format = None
+        self._sample_rate_hz = None
 
     # -- 文件管理 ----------------------------------------------------------
     def _header(self) -> bytes:
@@ -109,13 +110,16 @@ class RawArchive:
             "t0_perf": self._t0,             # 对应的 perf_counter，用于还原 t_host
             "rec_len": REC_LEN,
             "frame_len": FRAME_LEN,
-            # **单个通道**一周期的帧数。多通道同采时串口上一周期是它的
-            # 通道数倍 —— 读归档时别拿这个数去除总帧数。
-            "frames_per_cycle": frames_per_cycle(1, self._wire_format or "legacy"),
+            # 单组全灭和五个亮档的帧数，不含其他组点亮期间的等待帧。
+            "frames_per_cycle": frames_per_cycle(
+                1, self._wire_format or WIRE_LEGACY,
+                slot_frames=self.meta.get("slot_frames", SAMPLES_PER_SLOT)),
             "note": "t_rel = float64 小端，相对 t0_perf 的秒数；其后 raw 帧字节",
             **self.meta,
-            "wire_format": self._wire_format or "legacy",
+            "wire_format": self._wire_format or WIRE_LEGACY,
         }
+        if self._sample_rate_hz is not None:
+            h["sample_rate_hz"] = self._sample_rate_hz
         return (json.dumps(h, ensure_ascii=False) + "\n").encode("utf-8")
 
     def _open(self, t_host: float) -> None:
@@ -174,11 +178,12 @@ class RawArchive:
             if not frames:
                 return 0
             version = frames[0].wire_format
-            if any(f.wire_format != version for f in frames):
-                raise ValueError("同一批归档不能混合新旧协议")
-            if self._wire_format is not None and version != self._wire_format:
+            rate = frames[0].sample_rate_hz
+            if any(f.wire_format != version or f.sample_rate_hz != rate for f in frames):
+                raise ValueError("同一批归档不能混合不同协议或采样率")
+            if version != self._wire_format or rate != self._sample_rate_hz:
                 self._close_fh()
-            self._wire_format = version
+            self._wire_format, self._sample_rate_hz = version, rate
             t_first = float(frames[0].t_host)
             if self._fh is None:
                 self._open(t_first)
@@ -242,6 +247,14 @@ def read_header(path: Path | str) -> dict:
     return h
 
 
+def archive_sample_rate(header: dict) -> float:
+    """旧双探测器归档未记录每组采样率，沿用原来的 250 Hz。"""
+    rate = header.get("sample_rate_hz", OLD_SAMPLE_RATE_HZ)
+    if rate not in (OLD_SAMPLE_RATE_HZ, SAMPLE_RATE_HZ):
+        raise ValueError(f"不支持的每组采样率 {rate!r}")
+    return float(rate)
+
+
 def read_records(path: Path | str, *, last: int | None = None):
     """逐条产出 (t_rel, raw_bytes)。可选取最后 last 条完整记录。"""
     p = Path(path)
@@ -272,13 +285,19 @@ def replay(path: Path | str, channel: int | None = None) -> list[Frame]:
        交错的，而 `DarkSubtractor` 只认 (λ, ρ)、不认通道 —— 不筛就会把
        另一个通道的暗时隙扣到这个通道的信号上。2026-10-29 实测 2 号通道
        暗时隙峰峰 786,447，而 1 号只有 11,461，混着扣出来的净值毫无意义。
-       在线那两条链（online / acquire）安全是因为它们在处理前就按 byte10
+       在线那两条链（online / acquire）安全是因为它们在处理前就按回传通道
        过滤过，离线没有那道闸 —— 这个参数就是那道闸。
        默认 `None`（不筛）是为了兼容既有调用方，**新代码请显式传通道**。
     """
     h = read_header(path)
     t0 = float(h.get("t0_perf", 0.0))
-    st = FrameStream(wire_format=h.get("wire_format", "legacy"))
+    version = h.get("wire_format", WIRE_LEGACY)
+    rate = None if version == WIRE_LEGACY else archive_sample_rate(h)
+    st = FrameStream(wire_format=version, sample_rate_hz=rate)
+    if version != WIRE_LEGACY and "slot_frames" in h:
+        slots = h.get("slot_frames_by_channel", {})
+        for ch in CHANNELS_ALL:
+            st.set_slot_frames(ch, slots.get(str(ch), h["slot_frames"]))
     out: list[Frame] = []
     for t_rel, raw in read_records(path):
         out.extend(st.feed(raw, t_host=t0 + t_rel))
@@ -290,7 +309,7 @@ def replay(path: Path | str, channel: int | None = None) -> list[Frame]:
 def replay_channels(path: Path | str) -> dict[int, list[Frame]]:
     """同 `replay`，但按采集通道分好组：{通道号: [该通道的帧]}。
 
-    通道**从回传推断**（数据帧 byte10），不读归档头里下发过什么 ——
+    通道**从回传推断**（由协议层解析），不读归档头里下发过什么 ——
     下发了不等于设备开了（2026-10-28 实测：下发 2 号，292 帧回来全是 01）。
     """
     out: dict[int, list[Frame]] = {}

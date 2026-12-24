@@ -16,16 +16,16 @@ from scipy import signal
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from srs_cal.acquire import ADC_FULL_SCALE, BAUDRATES, DEFAULT_PORT, SerialWorker  # noqa: E402
-from srs_cal.archive import DEFAULT_DIR, read_header, read_records  # noqa: E402
+from srs_cal.serial_io import BAUDRATES, DEFAULT_PORT  # noqa: E402
+from srs_cal.workers import SerialWorker  # noqa: E402
+from srs_cal.archive import DEFAULT_DIR, archive_sample_rate, read_header, read_records  # noqa: E402
 from srs_cal.protocol import (  # noqa: E402
-    CHANNELS_ALL, SAMPLE_RATE_HZ, SAMPLES_PER_SLOT, WAVELENGTH_BY_CODE,
-    WIRE_PAIRED, FrameStream,
+    ADC_FULL_SCALE, CHANNELS_ALL, DISTANCES_CM as DISTANCES, FrameStream,
+    SAMPLE_RATE_HZ, SAMPLES_PER_SLOT, WAVELENGTHS_NM as WAVELENGTHS,
+    DUAL_FORMATS, is_complete_slot,
 )
 
 
-WAVELENGTHS = tuple(WAVELENGTH_BY_CODE.values())
-DISTANCES = (3.0, 4.0)
 FILTERS = (("陷波", "notch"), ("低通", "lowpass"), ("高通", "highpass"),
            ("带通", "bandpass"), ("直通", "none"))
 
@@ -41,19 +41,21 @@ class SlotBuffer:
     def feed(self, frames) -> bool:
         changed = False
         for f in frames:
+            if f.is_waiting:
+                continue
             channel = f.channel
-            identity = (f.cycle_id, f.wavelength_nm)
+            identity = f.slot_key
             pending = self.pending.get(channel)
             if pending is None or pending[0] != identity:
                 if pending is not None:
                     (_, wavelength), counts, values = pending
                     if wavelength in WAVELENGTHS:
                         changed = True
-                        if counts == [SAMPLES_PER_SLOT] * 2:
+                        if all(is_complete_slot(n) for n in counts):
                             self.latest[channel, wavelength] = np.asarray(values, dtype=float)
                         else:
                             self.invalid += 1
-                pending = (identity, [0, 0], [[], []])
+                pending = (identity, [0] * len(DISTANCES), [[] for _ in DISTANCES])
                 self.pending[channel] = pending
             if f.is_dark:
                 continue
@@ -65,22 +67,23 @@ class SlotBuffer:
         return changed
 
 
-def filter_slot(values, mode: str, frequency: float, upper: float, quality: float):
+def filter_slot(values, mode: str, frequency: float, upper: float, quality: float,
+                *, sample_rate_hz=SAMPLE_RATE_HZ):
     """在同一档内做双向滤波，输入可包含远近两个探测器。"""
     if mode == "none":
         return values.copy()
-    nyquist = SAMPLE_RATE_HZ / 2
+    nyquist = sample_rate_hz / 2
     if not 0 < frequency < nyquist:
         raise ValueError(f"频率须大于 0 且小于 {nyquist:g} Hz")
     if mode == "notch":
-        b, a = signal.iirnotch(frequency, quality, fs=SAMPLE_RATE_HZ)
+        b, a = signal.iirnotch(frequency, quality, fs=sample_rate_hz)
         return signal.filtfilt(b, a, values, axis=-1, method="gust")
     cutoff = frequency
     if mode == "bandpass":
         if not frequency < upper < nyquist:
             raise ValueError(f"带通上限须大于下限，且小于 {nyquist:g} Hz")
         cutoff = (frequency, upper)
-    sos = signal.butter(2, cutoff, btype=mode, fs=SAMPLE_RATE_HZ, output="sos")
+    sos = signal.butter(2, cutoff, btype=mode, fs=sample_rate_hz, output="sos")
     return signal.sosfiltfilt(sos, values, axis=-1)
 
 
@@ -92,6 +95,7 @@ class FilterWindow(QtWidgets.QWidget):
         self._serial_error = False
         self._dirty = True
         self._build()
+        self._set_rate(SAMPLE_RATE_HZ)
         self.refresh_ports()
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self.refresh)
@@ -132,7 +136,8 @@ class FilterWindow(QtWidgets.QWidget):
         self.quality_label = QtWidgets.QLabel("Q")
         self.quality = QtWidgets.QDoubleSpinBox()
         self.quality.setRange(1, 100)
-        self.quality.setValue(10)
+        # 500 Hz 的 100 帧只覆盖 0.2 s。缩短陷波响应时间，避免整档都处于瞬态。
+        self.quality.setValue(5)
         self.quality.setToolTip("Q 越大，陷波带宽越窄")
         self.channel = QtWidgets.QComboBox()
         for channel in CHANNELS_ALL:
@@ -153,9 +158,10 @@ class FilterWindow(QtWidgets.QWidget):
         info = QtWidgets.QHBoxLayout()
         legend = QtWidgets.QLabel(
             "<span style='color:#254e78'>━ 滤波前</span>　"
-            "<span style='color:#be4d22'>━ 滤波后</span>　·　"
-            f"{SAMPLE_RATE_HZ:g} Hz · 每波长最近一个完整 {SAMPLES_PER_SLOT} 帧档")
+            "<span style='color:#be4d22'>━ 滤波后</span>　·")
         info.addWidget(legend)
+        self.rate_label = QtWidgets.QLabel()
+        info.addWidget(self.rate_label)
         info.addStretch()
         self.summary = QtWidgets.QLabel()
         self.summary.setTextFormat(QtCore.Qt.PlainText)
@@ -217,6 +223,14 @@ class FilterWindow(QtWidgets.QWidget):
             plots[wavelength] = (plot, raw, filtered)
         return plots
 
+    def _set_rate(self, rate: float) -> None:
+        self.sample_rate_hz = rate
+        self.rate_label.setText(
+            f"档内采样率 {rate:g} Hz · 每波长最近一个完整 {SAMPLES_PER_SLOT} 帧档")
+        for spin in (self.frequency, self.upper):
+            spin.setMaximum(rate / 2 - 0.1)
+        self._request_refresh()
+
     def _mode_changed(self) -> None:
         mode = self.mode.currentData()
         self.frequency_label.setText({"notch": "中心频率", "bandpass": "下限"}.get(mode, "截止频率"))
@@ -268,7 +282,7 @@ class FilterWindow(QtWidgets.QWidget):
             self.source.setText("波特率须为正整数")
             return
         self.slots = SlotBuffer()
-        self._request_refresh()
+        self._set_rate(SAMPLE_RATE_HZ)
         self._serial_error = False
         self.worker = SerialWorker(port, baud)
         self.worker.framesReady.connect(self.on_frames)
@@ -307,10 +321,13 @@ class FilterWindow(QtWidgets.QWidget):
         if self.worker is not None:
             return False
         try:
-            if read_header(path).get("wire_format") != WIRE_PAIRED:
-                raise ValueError("请选择双探测器同帧的新协议归档")
+            header = read_header(path)
+            version = header.get("wire_format")
+            rate = archive_sample_rate(header)
+            if version not in DUAL_FORMATS:
+                raise ValueError("请选择双探测器同帧归档")
             slots = SlotBuffer()
-            stream = FrameStream(wire_format=WIRE_PAIRED)
+            stream = FrameStream(wire_format=version, sample_rate_hz=rate)
             for t_host, raw in read_records(path, last=12_000):
                 slots.feed(stream.feed(raw, t_host=t_host))
             if not slots.latest:
@@ -319,8 +336,8 @@ class FilterWindow(QtWidgets.QWidget):
             self.source.setText(f"打开失败 · {exc}")
             return False
         self.slots = slots
+        self._set_rate(rate)
         self.source.setText(f"归档末段 · {path.name}")
-        self._request_refresh()
         return True
 
     def refresh(self) -> None:
@@ -331,7 +348,7 @@ class FilterWindow(QtWidgets.QWidget):
         detector = self.detector.currentIndex()
         mode = self.mode.currentData()
         frequency, upper, quality = (spin.value() for spin in (self.frequency, self.upper, self.quality))
-        t_ms = np.arange(SAMPLES_PER_SLOT) * 1000 / SAMPLE_RATE_HZ
+        t_ms = np.arange(SAMPLES_PER_SLOT) * 1000 / self.sample_rate_hz
         shown = 0
         invalid = self.slots.invalid
         error = ""
@@ -362,7 +379,8 @@ class FilterWindow(QtWidgets.QWidget):
                     filtered_spectrum.clear()
                 else:
                     try:
-                        filtered = filter_slot(raw, mode, frequency, upper, quality)
+                        filtered = filter_slot(raw, mode, frequency, upper, quality,
+                                               sample_rate_hz=self.sample_rate_hz)
                         self._set_curves(filtered, t_ms, filtered_wave, filtered_spectrum)
                     except ValueError as exc:
                         error = str(exc)
@@ -377,7 +395,7 @@ class FilterWindow(QtWidgets.QWidget):
 
     def _set_curves(self, values, t_ms, wave, spectrum) -> None:
         wave.setData(t_ms, values - values.mean() if self.center.isChecked() else values)
-        frequency, power = signal.periodogram(values, fs=SAMPLE_RATE_HZ, window="hann")
+        frequency, power = signal.periodogram(values, fs=self.sample_rate_hz, window="hann")
         # dB 参考 1 ADC 计数²/Hz，避免恒定输入的 log10(0)。
         spectrum.setData(frequency, 10 * np.log10(np.maximum(power, 1e-12)))
 

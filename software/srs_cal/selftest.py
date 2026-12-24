@@ -1768,6 +1768,8 @@ def t19_online_ui() -> None:
                f"{win.cmb_chan.count()} 项")
         sent: list = []
         win.worker = type("W", (), {"send": lambda self, b: sent.append(b)})()
+        _check("19 在线窗口和各通道初始光强均为 50",
+               win.spn_bright.value() == 50 and set(win._gear_by_ch.values()) == {50})
         win.spn_bright.setValue(15)
         # 档位走防抖定时器，自检里没有事件循环等它 —— 直接调一次。
         win._send_brightness()
@@ -1820,25 +1822,25 @@ def t19_online_ui() -> None:
         _check("19 回到通道 1：帧被收下，提示撤掉",
                mine > 0 and other == 0 and win.lbl_chan.text() == "",
                f"本通道收下 {mine} 帧，其他通道 {other} 帧")
-        _check("19 指令帧仍与厂家样例逐字节一致（档位0、通道1）",
+        _check("19 调光指令默认带100帧（档位0、通道1）",
                build_brightness(0x00) == bytes.fromhex(
-                   "55AA1A010100010000000000000000000000000000000000001D"),
+                   "55AA1A0101000164" + "00" * 17 + "81"),
                format_frame(build_brightness(0x00)))
 
-        # --- 两个固定帧按钮：逐字节对着**用户给的那串**验 --------------------
+        # 桌面快捷启动使用默认光强 50、每档 50 帧。停止仍写光强 0。
         n0 = len(sent)
         win._on_cmd_start_ch2()
         _check("19 「启动通道2」送出的字节与指定值逐字节相同",
                sent[-1] == bytes.fromhex(
-                   "55AA1A0101640200000000000000000000000000000000000082")
-               and win.spn_bright.value() == 100 and win.channel() == 2
+                   "55AA1A0101320232" + "00" * 17 + "82")
+               and win.spn_bright.value() == 50 and win.channel() == 2
                and len(sent) == n0 + 1,
                f"档位 {win.spn_bright.value()}　通道 {win.channel()}　"
                f"本次发 {len(sent) - n0} 帧")
         win._on_cmd_stop_ch1()
         _check("19 「关闭通道一」byte4=00，不被重造成启动帧",
                sent[-1] == bytes.fromhex(
-                   "55AA1A010000010000000000000000000000000000000000001C")
+                   "55AA1A0100000132" + "00" * 17 + "4E")
                and sent[-1][4] == 0x00 and len(sent) == n0 + 2,
                f"末帧 byte4={sent[-1][4]:02X}，共发 {len(sent) - n0} 帧")
         win.cmb_chan.setCurrentIndex(0)          # 回通道 1，别影响后面的清屏断言
@@ -1917,10 +1919,21 @@ def t20_acquire_channel() -> None:
 
         # --- 下发：档位与通道同一帧 -----------------------------------------
         win.worker = _FakeWorker()
-        win.spn_bright.setValue(0x0F)
+        _check("20 未下发的通道显示默认值，保留未知光强",
+               win.spn_bright.value() == win.gear_in_effect() == 50
+               and not win._gear_by_ch and win.lbl_gearhex.text() == "= 0x32")
+        win.spn_bright.setValue(100)
+        win._send_brightness()
+        win.spn_bright.setValue(101)
         win.cmb_chan.setCurrentIndex(win.cmb_chan.findData(3))
+        _check("20 切换通道取消未发送调光，通道 3 不继承通道 1 光强",
+               win.worker.sent == [build_brightness(100, 1)] and not win._bright_timer.isActive()
+               and win.spn_bright.value() == 50 and win.lbl_gearhex.text() == "= 0x32"
+               and not win.chk_ch[3].isChecked() and win.channel_in_effect() == 1)
+        win.spn_bright.setValue(0x0F)
+        win._send_brightness()
         sent = win.worker.sent[-1]
-        _check("20 换通道立即下发，byte5=档位、byte6=通道",
+        _check("20 仅显式调光后下发，byte5=档位、byte6=通道",
                sent == build_brightness(0x0F, 3)
                and sent[5] == 0x0F and sent[6] == 3,
                sent.hex(" ").upper()[:29])
@@ -1951,6 +1964,10 @@ def t20_acquire_channel() -> None:
 
         # --- 回到通道 1：帧被收下 ---------------------------------------------
         win.cmb_chan.setCurrentIndex(win.cmb_chan.findData(1))
+        _check("20 切回通道 1 恢复光强 100，通道 3 仍是 15",
+               win.spn_bright.value() == win.gear_in_effect() == 100
+               and win.lbl_gearhex.text() == "= 0x64" and win._gear_by_ch[3] == 15
+               and len(win.worker.sent) == 2 and not win._bright_timer.isActive())
         _check("20 换通道清掉实时读数（旧通道的数字不能留在屏上）",
                win.latest == {} and win._n_chan_bad == 0
                and all(l.text() == "—" for l in win.live_lbl.values()))
@@ -1966,17 +1983,16 @@ def t20_acquire_channel() -> None:
         win.start_capture("A2")
         _check("20 本通道有数据时正常开采", win.capturing == "A2")
         win.on_frames(frames(1, n_cycles=6))
-        _check("20 Take 记下**经校验的**通道号",
-               len(win.takes) == 1 and win.takes[0].channel == 1,
+        _check("20 Take 记下经校验的通道号和所选通道的光强",
+               len(win.takes) == 1 and win.takes[0].channel == 1 and win.takes[0].brightness == 100,
                f"channel={win.takes[0].channel if win.takes else None}")
 
         # --- 两条固定的协议测试帧 ------------------------------------------
-        # 逐字节对着**用户给的那串**验，不是对着我们自己造的 —— 按钮送出去的
-        # 必须就是这 26 个字节。
+        # 用独立的 26 字节对照串检查按钮下发的完整指令。
         WANT_CH2 = bytes.fromhex(
-            "55AA1A0101640200000000000000000000000000000000000082")
+            "55AA1A0101320264" + "00" * 17 + "B4")
         WANT_STOP = bytes.fromhex(
-            "55AA1A010000010000000000000000000000000000000000001C")
+            "55AA1A0100000164000000000000000000000000000000000080")
         _check("20 对照串本身就是 26 字节（上一版拆成两段写多了一个字节）",
                len(WANT_CH2) == 26 and len(WANT_STOP) == 26,
                f"{len(WANT_CH2)} / {len(WANT_STOP)} 字节")
@@ -1987,8 +2003,8 @@ def t20_acquire_channel() -> None:
                win.worker.sent[-1] == WANT_CH2,
                win.worker.sent[-1].hex(" ").upper()[:23] + " … "
                + f"{win.worker.sent[-1][-1]:02X}")
-        _check("20 「启动通道2」后界面跟上（档位 100、通道 2），且不二次下发",
-               win.spn_bright.value() == 100 and win.channel() == 2
+        _check("20 「启动通道2」后界面跟上（档位 50、通道 2），且不二次下发",
+               win.spn_bright.value() == 50 and win.channel() == 2
                and len(win.worker.sent) == 1,
                f"档位 {win.spn_bright.value()}　通道 {win.channel()}　"
                f"共发 {len(win.worker.sent)} 帧")
@@ -1998,8 +2014,8 @@ def t20_acquire_channel() -> None:
                and win.worker.sent[-1][4] == 0x00,
                win.worker.sent[-1].hex(" ").upper()[:23] + " … "
                + f"{win.worker.sent[-1][-1]:02X}")
-        _check("20 关闭帧不会被重造成启动帧（走的是固定字节那条路）",
-               win.spn_bright.value() == 0 and win.channel() == 1
+        _check("20 停止帧发送 0，界面保留通道 1 启动光强，且不重发",
+               win.spn_bright.value() == 100 and win.channel() == 1
                and len(win.worker.sent) == 2,
                f"共发 {len(win.worker.sent)} 帧，"
                f"末帧 byte4={win.worker.sent[-1][4]:02X}")
@@ -2053,6 +2069,8 @@ def t20_acquire_channel() -> None:
             wb = load_workbook(path)
             head = [c.value for c in wb["明细"][1]]
             col = head.index("channel")
+            _check("20 Excel 明细光强跟随采集通道",
+                   all(r[head.index("brightness_gear")].value == 100 for r in wb["明细"].iter_rows(min_row=2)))
             _check("20 「明细」有 channel 列，且每行都填上了",
                    all(r[col].value == 1 for r in wb["明细"].iter_rows(min_row=2)),
                    f"列 {col}，{wb['明细'].max_row - 1} 行")
@@ -2771,7 +2789,7 @@ print("@@" + json.dumps(out))
 
 
 def t24_paired_protocol() -> None:
-    """用户确认的新协议：每物理帧两探测器，每档100帧，6档/通道。"""
+    """旧版合并档码协议，每物理帧两探测器，每档100帧，6档/通道。"""
     import tempfile
     from dataclasses import replace
     from srs_cal.protocol import (FrameStream, parse_paired_frame, build_paired_frame,
@@ -2812,7 +2830,7 @@ def t24_paired_protocol() -> None:
            and frames_per_cycle(4, "paired") == 2400)
     _check("24 下行启停/档位/通道字节保持不变",
            build_cmd(True, 100, 2).hex().upper()
-           == "55AA1A01016402" + "00" * 18 + "82")
+           == "55AA1A0101640264" + "00" * 17 + "E6")
 
     # 恒定光强，逐包给真实4ms间隔。暗和亮可具有不同符号。
     net = {670.0: (6000, 60000), 770.0: (14000, 90000)}
@@ -2886,7 +2904,7 @@ def t24_paired_protocol() -> None:
                and len(list(read_records(path))) == 600
                and restored == frames[:1200])
 
-    dec = Decoder(need=2)
+    dec = Decoder(need=2, wire_format="paired")
     pts = []
     for t, b in records:
         pts.extend(dec.feed_bytes(b, t_host=t))
@@ -2897,11 +2915,11 @@ def t24_paired_protocol() -> None:
            len(pts) == 4 and all(abs(p.rso2 - ref.toi) < 1e-10 for p in pts)
            and np.allclose(np.diff([p.t for p in pts]), 2.4),
            f"TOI {[p.rso2 for p in pts]}，参考 {ref.toi:.6f}")
-    offline = Decoder(need=2)
+    offline = Decoder(need=2, wire_format="paired")
     replay_pts = offline.feed_frames(frames)
     _check("24 新协议字节流和Frame回放输出一致", replay_pts == pts)
     # 通道交错，第二路与第一路保持不同光强，不能混暗或混窗。
-    multi = Decoder(need=2)
+    multi = Decoder(need=2, wire_format="paired")
     multi_pts = []
     for t, b in records:
         p = parse_paired_frame(b)
@@ -2958,6 +2976,7 @@ def t24_paired_protocol() -> None:
     win.chk_print.setChecked(False)
     win.worker = Worker()
     try:
+        win.spn_slot_frames.setValue(100)  # 此处回放旧 100 帧归档。
         win.spn_frames.setValue(20)
         win.start_capture("A2")
         for i in range(0, len(frames), 128):
@@ -3049,7 +3068,8 @@ def t24_paired_protocol() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         cal = Calibration.load(CAL_DIR / DEFAULT_CAL)
-        online = OnlineWindow(cal, archive_dir=Path(td))
+        online = OnlineWindow(cal, archive_dir=Path(td), slot_frames=100,
+                              mean_clip=False)  # 旧 paired 归档按严格口径回归
         online.spn_avg.setValue(2)
         online.worker = Worker()
         try:
@@ -3061,7 +3081,8 @@ def t24_paired_protocol() -> None:
             recorded = next(Path(td).glob("*.srsraw"))
             meta = read_header(recorded)
             _check("24 在线归档保留每个原始包，记录联合筛选方法和起始窗口",
-                   meta["cycle_method"] == CYCLE_METHOD and meta["avg_cycles_at_start"] == 2
+                   meta["cycle_method"] == CYCLE_METHOD and meta["clip_policy"] == "raw"
+                   and meta["avg_cycles_at_start"] == 2
                    and [raw for _, raw in read_records(recorded)] == [raw for _, raw in records])
             _check("24 在线界面按两周期平均出4点，波特率和计数与采集端相同",
                    online.cmb_baud.currentText() == "460800"
@@ -3214,18 +3235,18 @@ def t25_filter_view() -> None:
     from PyQt5 import QtWidgets
     from srs_cal.archive import RawArchive, read_records
     from srs_cal.filter_view import FilterWindow, WAVELENGTHS
-    from srs_cal.protocol import FrameStream, build_paired_frame
+    from srs_cal.protocol import FrameStream, build_grouped_frame
 
     print("\n[25] 串口滤波与频谱")
-    st = FrameStream(wire_format="paired")
+    st = FrameStream(wire_format="grouped")
     frames = []
     for w in (0., *WAVELENGTHS, 0.):
         for i in range(100):
             if w == 770. and i == 0:
                 continue
-            ripple = round(5000 * np.sin(2 * np.pi * i / 5))
-            frames.extend(st.feed(build_paired_frame(w, 20000 + ripple, 50000 + 2*ripple),
-                                  t_host=len(frames) / 500.))
+            ripple = round(5000 * np.sin(2 * np.pi * i / 10))
+            frames.extend(st.feed(build_grouped_frame(w, 20000 + ripple, 50000 + 2*ripple),
+                                  t_host=len(frames) / 1000.))
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     win = FilterWindow()
     try:
@@ -3241,6 +3262,7 @@ def t25_filter_view() -> None:
         _check("25 五个波长独立显示，99帧档跳过，50Hz峰被压低",
                tuple(win.waveforms) == WAVELENGTHS and len(win.slots.latest) == 4
                and win.slots.invalid == 1 and x[np.argmax(y)] == 50.
+               and x[-1] == 250 and win.waveforms[810.][1].getData()[0][-1] == 198
                and fy[np.argmax(y)] < max(y) - 10.)
         win.mode.setCurrentIndex(win.mode.findData("bandpass"))
         win.upper.setValue(40.)
@@ -3264,6 +3286,22 @@ def t25_filter_view() -> None:
             _check("25 归档尾部读取对齐原始记录，窗口加载归档后保留四个完整档",
                    list(read_records(path, last=4)) == records[-4:]
                    and win.open_archive(path) and len(win.slots.latest) == 4)
+            # 早期 grouped 归档没有采样率，回放要保留 4 ms 间隔。
+            import json
+            from srs_cal.archive import replay
+            with path.open("rb") as fh:
+                header = json.loads(fh.readline())
+                body = fh.read()
+            header.pop("sample_rate_hz")
+            old_path = path.with_name("old.srsraw")
+            old_path.write_bytes((json.dumps(header) + "\n").encode() + body)
+            win.open_archive(old_path)
+            win.refresh()
+            _check("25 旧归档回放恢复 250 Hz，重新载入新归档恢复 500 Hz",
+                   win.sample_rate_hz == replay(old_path)[0].sample_rate_hz == 250
+                   and before.getData()[0][-1] == 125
+                   and win.waveforms[810.][1].getData()[0][-1] == 396
+                   and win.open_archive(path) and win.sample_rate_hz == 500)
     finally:
         win.close()
 
@@ -3296,6 +3334,1108 @@ def t26_joint_cycles() -> None:
            not keep.any() and rejected == 4 and np.isnan(mean).all())
 
 
+def t27_serial_contract() -> None:
+    """独立的字节样本和模拟串口。禁止连接实机。"""
+    from unittest.mock import patch
+    from srs_cal import acquire, online, workers
+    from srs_cal.protocol import (CMD_START_CH2, CMD_STOP_CH1, FrameStream,
+                                  command_fields, split_fields)
+    from srs_cal.robust import BurstAggregator
+    from srs_cal.serial_io import read_batch
+
+    print("\n[27] 串口读写、诊断字段和跨通道分档回归")
+    # 原始包独立于造帧函数，保留区故意非零，检测字段错位。
+    def packet(code):
+        prefix = bytes.fromhex("55 AA 1A 02") + bytes([code])
+        payload = bytes.fromhex("FF FF FF FE 00 00 00 03") + b"\xA5" + bytes(11)
+        body = prefix + payload
+        return body + bytes([sum(body[2:]) & 255])
+
+    first = packet(6)
+    stream = FrameStream(wire_format="paired")
+    far, near = stream.feed(first)
+    _check("27 远近 ADC、保留区及校验来自同一原始包",
+           far.adc == -2 and near.adc == 3 and far.adc_bytes == first[5:9]
+           and near.adc_bytes == first[9:13] and far.reserved == near.reserved == first[13:25]
+           and far.checksum_ok and near.checksum_ok
+           and "".join(split_fields(first, "paired")) == first.hex().upper())
+    _check("27 指令与界面同步使用实际下发的档位和通道",
+           command_fields(CMD_START_CH2) == (True, 50, 2)
+           and command_fields(CMD_STOP_CH1) == (False, 0, 1))
+
+    stream.reset()
+    agg = BurstAggregator()
+    values = []
+    for code, count in [(0, 200), (6, 100), (1, 100), (7, 99), (2, 1), (8, 1)]:
+        for frame in stream.feed(packet(code) * count):
+            values.extend(agg.feed(frame))
+    _check("27 相邻通道独立封口，200 帧长档和 99 帧短档均不进入均值",
+           [(f.channel, f.wavelength_nm, f.adc) for f in values] ==
+           [(2, 0., -2), (2, 0., 3), (1, 670., -2), (1, 670., 3)]
+           and agg.n_incomplete == 4)
+    stream.reset()
+    for code in (0, 2, 1, 3, 4, 5):
+        stream.feed(packet(code) * 100)
+    stream.feed(packet(0))
+    _check("27 档序错乱仍计入异常周期，重置后不残留上一批通道",
+           stream.n_short_cycles == 1 and stream.n_cycles == 2
+           and stream.channels_seen == (1,))
+
+    class MemoryPort:
+        def __init__(self):
+            self.buffer = bytearray()
+            self.sent = []
+            self.closed = False
+
+        @property
+        def in_waiting(self):
+            return len(self.buffer)
+
+        def read(self, count):
+            chunk = bytes(self.buffer[:count])
+            del self.buffer[:count]
+            return chunk
+
+        def write(self, data):
+            self.sent.append(data)
+            return len(data)
+
+        def close(self):
+            self.closed = True
+
+    port = MemoryPort()
+    stream.reset()
+    no_data = read_batch(port, stream)
+    port.buffer.extend(first[:1])
+    head = read_batch(port, stream)
+    port.buffer.extend(first[1:] + packet(7))
+    frames = read_batch(port, stream)
+    _check("27 读取超时和半包不产出，后续粘包按物理帧计数且共用接收时间",
+           no_data == head == [] and stream.n_frames == 2 and len(frames) == 4
+           and len({f.t_host for f in frames}) == 1 and stream.n_dropped == 0)
+
+    worker = workers.SerialWorker("MEMORY", 460800)
+    worker.stream.set_slot_frames(2, 75)
+    worker.send(CMD_START_CH2)
+    worker.send(CMD_STOP_CH1)
+    body = bytes.fromhex("55 AA 1A 02 02 00 FF FF FF FE 00 00 00 03") + bytes(11)
+    port.buffer.extend(body + bytes([sum(body[2:]) & 255]))
+    received = []
+    worker.framesReady.connect(received.extend)
+    written = []
+    worker.commandWritten.connect(written.append)
+    # 在调用线程同步执行一轮，第二次读之前退出，不启动后台线程。
+    def receive_once(ser, stream):
+        worker._run = False
+        return read_batch(ser, stream)
+
+    with patch("serial.Serial", return_value=port), patch.object(workers, "read_batch", receive_once):
+        worker.run()
+    _check("27 模拟串口指令按序发送，收到两路后释放端口，旧导入仍可用",
+           port.sent == written == [CMD_START_CH2, CMD_STOP_CH1] and port.closed
+           and [f.adc for f in received] == [-2, 3]
+           and acquire.SerialWorker is online.SerialWorker is workers.SerialWorker
+           and acquire.SimWorker is online.SimWorker is workers.SimWorker)
+    _check("27 快捷启动通道 2 后，周期统计从 75 帧档长切回默认 100 帧",
+           worker.stream.frames_per_cycle == 6 * 100)
+    short = workers.SerialWorker("MEMORY", 460800)
+    short.send(CMD_START_CH2)
+    failures = []
+    short.failed.connect(failures.append)
+    short.commandWritten.connect(written.append)
+    port = MemoryPort()
+    with patch("serial.Serial", return_value=port), patch.object(port, "write", return_value=8):
+        short.run()
+    _check("27 串口短写报告失败，不发写入成功信号",
+           len(failures) == 1 and "8/26" in failures[0] and port.closed and len(written) == 2)
+
+
+def t28_grouped_protocol() -> None:
+    """当前固件分组回传。全程使用内存字节流，不打开串口。"""
+    import tempfile
+    from PyQt5 import QtWidgets
+    from srs_cal import acquire, online, workers
+    from srs_cal.archive import read_header, read_records, replay
+    from srs_cal.decoder import Decoder
+    from srs_cal.protocol import (DEFAULT_WIRE_FORMAT, SAMPLE_RATE_HZ, FrameStream,
+                                  build_grouped_frame, grouped_cycle_seconds,
+                                  parse_grouped_frame, split_fields)
+
+    print("\n[28] 独立组号与组内光源 / 双组共用灭灯时段 / 档内 500 Hz")
+    raw = bytes.fromhex("55 AA 1A 02 02 05 00 7F FF FF 00 7F FF FF " + "00 " * 11 + "1D")
+    pair = parse_grouped_frame(raw)
+    _check("28 截图 02 05 校验 1D，第 2 组 950 nm，两路正满量程",
+           DEFAULT_WIRE_FORMAT == "grouped" and raw == build_grouped_frame(950, 8388607, 8388607, 2)
+           and [(f.channel, f.wavelength_nm, f.distance_cm, f.adc, f.raw_primary)
+                for f in pair] == [(2, 950., 4., 8388607, True), (2, 950., 3., 8388607, False)])
+    wavelengths = (0, 670, 770, 810, 850, 950)
+    mapped = []
+    for ch in range(1, 5):
+        for slot, wl in enumerate(wavelengths):
+            b = build_grouped_frame(wl, -8388608, 0x123456, ch)
+            far, near = parse_grouped_frame(b)
+            mapped.append(split_fields(b, "grouped") == [
+                "55AA", "1A", "02", f"{ch:02X}", f"{slot:02X}",
+                "FF800000", "00123456", "00", "00" * 10, f"{b[-1]:02X}"]
+                and far.adc_bytes == b[6:10] and near.adc_bytes == b[10:14]
+                and far.adc == -8388608 and near.adc == 0x123456
+                and all(f.channel == ch and f.wavelength_nm == wl and f.reserved == bytes(10)
+                        for f in (far, near)))
+    _check("28 四组各六档和远近端字节边界，负满量程正确符号扩展", all(mapped))
+
+    def altered(index, value):
+        packet = bytearray(raw)
+        packet[index] = value
+        packet[-1] = sum(packet[2:25]) & 255
+        return bytes(packet)
+
+    invalid = [altered(i, v) for i, v in ((0, 0), (2, 25), (3, 1), (4, 0), (4, 5),
+                                         (5, 6), (6, 255), (11, 128), (14, 2), (14, 3),
+                                         (15, 1), (24, 1))]
+    invalid.append(altered(5, 0)[:14] + b"\x01" + bytes(10) + bytes([raw[-1] - 4]))
+    _check("28 校验通过仍拒绝非法帧头、长度、类型、组号、光源、符号扩展与保留区",
+           all(parse_grouped_frame(b) is None for b in invalid))
+    st = FrameStream(wire_format="grouped")
+    corrupt = raw[:-1] + b"\x00"
+    got = st.feed(b"noise" + corrupt + raw[:1]) + st.feed(raw[1:] + invalid[4] + raw)
+    _check("28 错包重同步，半包和粘包后每帧只计一次",
+           st.n_frames == 2 and st.n_bad_checksum == 1 and len(got) == 4
+           and st.n_dropped == 57 and all(f.raw == raw for f in got))
+
+    # 无等待帧的兼容模式。暗档两组交替回传，亮档先后发 100 帧。各组的暗电平、亮度不同。
+    worker = workers.SerialWorker("MEMORY", 460800)
+    decoder = Decoder(need=2)
+    frames, points = [], []
+    net = {670: (6000, 60000), 770: (14000, 90000)}
+
+    def emit(wl, ch, t):
+        far, near = (0, 0) if wl == 0 else net.get(wl, (10000, 70000))
+        b = build_grouped_frame(wl, ch * (far + 300), ch * (near - 500), ch)
+        frames.extend(worker.stream.feed(b, t_host=t))
+        points.extend(decoder.feed_bytes(b, t_host=t))
+
+    for cycle in range(4):
+        start = cycle * 2.2
+        for i in range(100):
+            emit(0, 1, start + i * 0.002)
+            emit(0, 2, start + i * 0.002 + 0.001)
+        for j, wl in enumerate(wavelengths[1:]):
+            for ch in (1, 2):
+                for i in range(100):
+                    emit(wl, ch, start + (2 * j + ch) * 0.2 + i * 0.002)
+    _check("28 共用灭灯时段只计一次，各组都测得 2.2 秒/轮",
+           grouped_cycle_seconds(1) == 1.2 and grouped_cycle_seconds(2) == 2.2
+           and all(np.isclose(worker.stream.measured_cycle_seconds(ch), 2.2)
+                   for ch in (1, 2)))
+    stats = decoder.stats()
+    _check("28 共享串口与默认解码器按组独立计数，每档 100 帧有效，两组 1200 帧一轮",
+           SAMPLE_RATE_HZ == 500 and stats["wire_format"] == worker.stream.wire_format == "grouped"
+           and len(frames) == 9600 and stats["n_frames"] == worker.stream.n_frames == 4800
+           and stats["frames_per_cycle"] == 1200 and stats["cycles_by_channel"] == {1: 4, 2: 4}
+           and stats["n_short_cycles"] == stats["incomplete_detector_slots"] == 0)
+    ref = compute_toi(np.array([[60000., 6000.], [90000., 14000.]]), decoder._geom)
+    _check("28 两组各出两点，分别扣暗，间隔 2.2 秒",
+           all(sum(p.channel == ch for p in points) == 2
+               and np.allclose(np.diff([p.t for p in points if p.channel == ch]), [2.2])
+               for ch in (1, 2))
+           and all(abs(p.rso2 - ref.toi) < 1e-10 for p in points))
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    win = acquire.MainWindow(simulate=False)
+    win.chk_print.setChecked(False)
+    win.cmb_chan.setCurrentIndex(win.cmb_chan.findData(2))
+    win.worker = worker
+    try:
+        win.spn_slot_frames.setValue(100)  # 此处回放原 100 帧档长。
+        win.spn_frames.setValue(20)
+        win.start_capture("A2")
+        win.on_frames(frames)
+        _check("28 acquire 选择第 2 组只采集该组，远近各 5 波长，连续两轮",
+               np.isclose(win._cycle_hz(), 1 / 2.2)
+               and win._frames_seen == 4800 and win._n_chan_ok == win._n_chan_bad == 2400
+               and len(win.takes) == 1 and win.takes[0].complete()
+               and all(n == 2 for n in win.takes[0].count.values())
+               and win.takes[0].mean[(670., 4.)] == 12000
+               and win.takes[0].mean[(670., 3.)] == 120000)
+    finally:
+        win.worker = None
+        win.close()
+
+    with tempfile.TemporaryDirectory() as td:
+        cal = online.Calibration.load(online.CAL_DIR / online.DEFAULT_CAL)
+        monitor = online.OnlineWindow(cal, archive_dir=Path(td), slot_frames=100)
+        monitor.spn_avg.setValue(2)
+        monitor.worker = worker
+        try:
+            monitor.chk_rec.setChecked(True)
+            monitor._start_record()
+            monitor._on_frames(frames)
+            monitor._stop_record()
+            path = next(Path(td).glob("*.srsraw"))
+            _check("28 online 第 1 组使用本组净值，物理帧计数不翻倍",
+                   monitor._frames == 4800 and monitor.pipe.n_frames == 2400
+                   and monitor._n_chan_ok == monitor._n_chan_bad == 2400
+                   and len(monitor.toi_hist) == 2
+                   and np.array_equal(monitor.last_I, [[90000, 14000], [70000, 10000],
+                                                       [70000, 10000]]))
+            monitor.spn_avg.setValue(20)
+            for fps in (500, 700, 1000):
+                monitor._fps = fps
+                monitor._sync_avg()
+                _check(f"28 串口瞬时 {fps} 帧/秒，20 周期窗口仍为 44 秒",
+                       np.isclose(monitor._cycles_per_s(), 1 / 2.2)
+                       and "44.0 s" in monitor.lbl_avg.text())
+            _check("28 新归档每物理帧只写一次，回放两组读数与原始数据一致",
+                   read_header(path)["wire_format"] == "grouped" and read_header(path)["sample_rate_hz"] == 500
+                   and len(list(read_records(path))) == 4800 and replay(path) == frames)
+        finally:
+            monitor.worker = None
+            monitor.close()
+
+    stream = worker.stream
+    stream.reset()
+    stream.feed(build_grouped_frame(0, 1, 2) * 99, t_host=0)
+    for wl in wavelengths[1:]:
+        stream.feed(build_grouped_frame(wl, 3, 4) * 100, t_host=0.5)
+    stream.feed(build_grouped_frame(0, 1, 2), t_host=1.2)
+    _check("28 半档接入不误报档长和周期时间，重置后无残留",
+           stream.measured_cycle_seconds(1) is None and stream.measured_cycle_seconds(2) is None
+           and stream.n_short_cycles == 1 and not stream.slot_warning(1))
+
+
+def t29_grouped_waiting() -> None:
+    """双组每 2 ms 各一帧。等待帧保留原始波形，不参与暗档和亮档均值。"""
+    from scipy import signal
+    from srs_cal.dual_raw_view import Traces, design_filter, feed_pairs, make_series, spectrum_db
+    from srs_cal.protocol import (FrameStream, STATUS_ACTIVE, STATUS_WAITING, WIRE_GROUPED,
+                                  WAVELENGTHS_NM, build_grouped_frame)
+    from srs_cal.robust import BurstAggregator
+
+    print("\n[29] 双组连续回传 / 全灭、等待分离 / 逐帧滤波")
+    st = FrameStream(wire_format=WIRE_GROUPED)
+    agg = BurstAggregator()
+    sos = design_filter("notch", 50, 70, 5, (.5, 110))
+    buffers = {ch: Traces(sos) for ch in (1, 2)}
+    samples = []
+    for tick in range(1101):
+        slot = tick // 100 % 11
+        data = bytearray()
+        for ch in buffers:
+            if slot == 0:
+                wl, status, adc = 0, 0, 100 * ch
+            elif slot % 2 == ch % 2:
+                wl = WAVELENGTHS_NM[(slot - 1) // 2]
+                status, adc = STATUS_ACTIVE, int(wl) * ch
+            else:
+                wl, status, adc = 0, STATUS_WAITING, -10000 * ch
+            data.extend(build_grouped_frame(wl, adc, -adc, ch, status=status))
+        frames = st.feed(data, t_host=tick / 500.)
+        feed_pairs(buffers, frames)
+        for f in frames:
+            samples.extend(agg.feed(f))
+    _check("29 两组一轮共 2200 帧，等待不触发周期、两组均为 2.2 秒",
+           st.n_frames == 2202 and st.frames_per_cycle == 2200 and st.n_short_cycles == 0
+           and all(st.cycles_of(ch) == 2 and st.measured_cycle_seconds(ch) == 2.2 for ch in buffers))
+    _check("29 两组各六档两路均值，等待不混入全灭和亮灯",
+           len(samples) == 24 and not agg.n_incomplete and all(
+               not f.is_waiting and f.adc == (100 if f.is_dark else f.wavelength_nm)
+               * f.channel * (1 if f.distance_cm == 4 else -1) for f in samples))
+    for ch, trace in buffers.items():
+        x, raw, filtered, sections, _ = make_series(trace, 2500)
+        pattern = [0.]
+        for wl in WAVELENGTHS_NM:
+            pattern.extend([wl, None] if ch == 1 else [None, wl])
+        _check(f"29 通道 {ch} 等待与全灭分别着色，近端在上、远端在下",
+               len(x) == 1101 and not trace.incomplete and [s[2] for s in sections] == pattern + [0.]
+               and np.array_equal(raw[:, ch * 100], [-670 * ch, 670 * ch]))
+        ref, _ = signal.sosfilt(sos, raw.T, axis=0, zi=signal.sosfilt_zi(sos)[:, :, None] * raw[:, 0])
+        freq, _ = spectrum_db(raw[:, :-1], filtered[:, :-1])
+        _check(f"29 通道 {ch} 连续因果滤波保留等待帧，单组频谱上限 250 Hz",
+               np.allclose(ref.T, filtered) and np.isclose(freq[-1], 250.))
+    st.reset()
+    _check("29 重连清除等待状态", not st.has_waiting and not st.channels_seen)
+
+    # 500 Hz 下，前 40 帧为切换段，余下 6 个工频周期。第 41 帧削顶应整组剔除。
+    from srs_cal.robust import BURST_METHOD
+    agg = BurstAggregator()
+    slots = []
+    for i in range(101):
+        step = 300 if i < 40 else (50 if i % 10 < 5 else -50)
+        far = 8388607 if i == 39 else 1000 + step
+        near = -8388608 if i == 40 else 2000 + step
+        for f in st.feed(build_grouped_frame(0 if i < 100 else 670, far, near), t_host=i / 500):
+            slots.extend(agg.feed(f))
+    _check("29 保留 80 ms 保护区与 20 ms 分组，取样段削顶计入 10 帧剔除",
+           BURST_METHOD == "skip40-group10-mad5"
+           and [(s.adc, s.clipped_count, s.clipped_after_skip) for s in slots]
+           == [(1000, 1, 0), (2000, 1, 1)] and agg.n_rejected == 10
+           and all(s.sample_count == 100 and np.isclose(s.t_host, .099) for s in slots))
+    short = st.feed(build_grouped_frame(670, 1, 2) * 49 + build_grouped_frame(770, 3, 4))
+    _check("29 配置为 100 帧时拒收 50 帧档",
+           not [v for f in short for v in agg.feed(f)] and agg.n_incomplete == 2)
+    st.reset()
+    for w in [0, *WAVELENGTHS_NM]:
+        st.feed(build_grouped_frame(w, 1, 2) * 50)
+    st.feed(build_grouped_frame(0, 1, 2) * 100)
+    _check("29 配置为 100 帧时仅提示实收 50 帧的通道",
+           "实收 50 帧，需 100 帧" in st.slot_warning(1) and not st.slot_warning(2)
+           and st.measured_cycle_seconds(1) is None)
+    for w in [*WAVELENGTHS_NM, 0]:
+        st.feed(build_grouped_frame(w, 1, 2) * 100)
+    _check("29 恢复 100 帧后清除档长提示", not st.slot_warning(1))
+
+
+def t30_command_slots():
+    """使用内存串口测试十进制帧数和波形工具。"""
+    from unittest.mock import Mock, patch
+    from PyQt5 import QtWidgets
+    from srs_cal.dual_raw_view import DualRawViewer, feed_pairs
+    from srs_cal.protocol import (build_cmd, build_brightness, build_command,
+                                  build_grouped_frame, FrameStream, WIRE_GROUPED,
+                                  STATUS_WAITING, WAVELENGTHS_NM, command_slot_frames)
+    print("\n[30] 每档帧数")
+    from srs_cal.serial_io import DEFAULT_GEAR
+    _check("30 默认光强 50、通道 1、每档 100 帧，校验=B3",
+           DEFAULT_GEAR == 50 and build_command(True) ==
+           bytes.fromhex("55 AA 1A 01 01 32 01 64") + bytes(17) + b"\xb3")
+    _check("30 普通调光与显式设置 100 帧的指令一致",
+           command_slot_frames(build_brightness(255)) == 100
+           and build_brightness(255) == build_brightness(255, slot_frames=100) ==
+           bytes.fromhex("55 AA 1A 01 01 FF 01 64") + bytes(17) + b"\x80")
+    _check("30 旧版调光帧仍可读取",
+           command_slot_frames(bytes.fromhex("55 AA 1A 01 01 FF 01") + bytes(18) + b"\x1c") is None)
+    bad = []
+    for value in (0, 9, 201, 12.5):
+        try:
+            build_cmd(True, 1, 1, value)
+        except ValueError:
+            bad.append(value)
+    _check("30 拒绝越界帧数和小数", len(bad) == 4)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    viewer = DualRawViewer()
+    try:
+        _check("30 波形窗口未连接时禁用下发，默认光强 50、每档 50 帧",
+               not viewer.spn_frames.isEnabled() and viewer.spn_frames.value() == 50
+               and viewer.spn_bright.value() == 50 and viewer.view.currentData() == 2500
+               and viewer.duration.text() == "100 ms / 档" and viewer.freq.maximum() == 249.9)
+        with patch("srs_cal.dual_raw_view.SerialWorker") as factory:
+            viewer.port.setCurrentText("TEST")
+            viewer.channel.setCurrentIndex(1)
+            viewer.link.click()
+            worker = factory.return_value
+            _check("30 打开串口前不发指令", not worker.send.called)
+            viewer.channel.setCurrentIndex(0)
+            viewer.serial_status("已连接 TEST")
+            viewer.serial_status("已连接 TEST")
+            _check("30 只启动点击连接时选择的通道 2 一次，重复通知不重发",
+                   worker.send.call_count == 1 and worker.send.call_args[0][0] ==
+                   bytes.fromhex("55 AA 1A 01 01 32 02 32") + bytes(17) + b"\x82"
+                   and viewer.buffers[2].slot_frames == 50 and viewer.buffers[1].slot_frames is None)
+            viewer.link.click()
+            viewer.finished()
+            worker.send.reset_mock()
+            viewer.link.click()
+            viewer.failed("打开失败")
+            viewer.finished()
+            _check("30 连接失败不发送", not worker.send.called)
+            viewer.link.click()
+            viewer.serial_status("已连接 TEST")
+            _check("30 重连后对当前通道 1 自动下发一次",
+                   worker.send.call_count == 1 and worker.send.call_args[0][0] ==
+                   bytes.fromhex("55 AA 1A 01 01 32 01 32") + bytes(17) + b"\x81")
+            worker.send.reset_mock()
+        viewer.spn_bright.setValue(255)
+        for n in (10, 37, 100, 200):
+            viewer.spn_frames.setValue(n)
+            viewer.btn_frames.click()
+            cmd = worker.send.call_args[0][0]
+            stream = FrameStream(wire_format=WIRE_GROUPED)
+            stream.set_slot_frames(1, n)
+            t = 0
+            for w in [0, *WAVELENGTHS_NM, 0]:
+                feed_pairs(viewer.buffers, stream.feed(build_grouped_frame(w, 100, 200) * n,
+                                                       t_host=t / 500))
+                t += n
+            trace = viewer.buffers[1]
+            _check(f"30 {n} 帧下发、波形、实收档长和周期一致",
+                   len(cmd) == 26 and cmd[7] == n and command_slot_frames(cmd) == n
+                   and cmd[-1] == (28 + n) % 256 and cmd == build_command(True, 255, 1, n)
+                   and viewer.duration.text() == f"{2 * n} ms / 档"
+                   and trace.last_light == (950, n) and not trace.incomplete
+                   and stream.frames_per_cycle == 6 * n and not stream.n_short_cycles
+                   and stream.measured_cycle_seconds(1) == 6 * n / 500)
+        feed_pairs(viewer.buffers, stream.feed(build_grouped_frame(0, 1, 2, status=STATUS_WAITING) * 17))
+        feed_pairs(viewer.buffers, stream.feed(build_grouped_frame(670, 1, 2)))
+        _check("30 对侧等待时长不参与本组缺帧判断", not trace.incomplete)
+        viewer.channel.setCurrentIndex(1)
+        _check("30 切换通道默认光强 50、每档 50 帧，无额外指令",
+               viewer.spn_bright.value() == 50 and viewer.spn_frames.value() == 50
+               and worker.send.call_count == 4)
+        viewer.spn_frames.setValue(10)
+        viewer.btn_stop.click()
+        viewer.channel.setCurrentIndex(0)
+        _check("30 停止指令带帧数，切回通道一恢复 200 帧",
+               worker.send.call_args[0][0] == build_cmd(False, 0, 2, 10)
+               and viewer.spn_frames.value() == 200 and worker.send.call_count == 5)
+        viewer.spn_frames.setValue(50)
+        viewer.spn_bright.setValue(2)
+        last_light = viewer.buffers[1].last_light
+        viewer.btn_bright.click()
+        cmd = worker.send.call_args[0][0]
+        viewer._on_command_written(cmd)
+        _check("30 调光同时发送当前 50 帧，重新同步本通道的实收统计",
+               cmd == bytes.fromhex("55 AA 1A 01 01 02 01 32") + bytes(17) + b"\x51"
+               and viewer.buffers[1].slot_frames == viewer._requested_frames[1] == 50
+               and last_light is not None and viewer.buffers[1].last_light is None
+               and "每档 50 帧" in viewer.info.text() and "已写入串口" in viewer.info.text())
+        viewer.buffers[1].last_light = (810, 50)
+        viewer.spn_bright.setValue(3)
+        viewer.btn_bright.click()
+        _check("30 同档长调光保持实收统计，通道 2 的帧数不变",
+               worker.send.call_args[0][0] == build_brightness(3, 1, 50)
+               and viewer.buffers[1].last_light == (810, 50)
+               and viewer._requested_frames[2] == 10)
+    finally:
+        viewer.worker = None
+        viewer.close()
+
+
+def t31_calibration_replay():
+    """可复现的双通道标定，不依赖本机采集文件。"""
+    import io
+    import tempfile
+    from contextlib import redirect_stdout
+    from PyQt5 import QtWidgets
+    from srs_cal import acquire, calibrate_srs, online, run_srs_v1
+    from srs_cal.protocol import Frame
+    from srs_cal.chpipe import ChannelPipeline, TimeBase
+    from srs_cal.calibration_data import load_measurements
+
+    print("\n[31] 按通道标定、在线与离线一致性")
+    wl = hw.DESKTOP_SRS_NM
+    blocks = ("A2", "A3", "B3")
+    takes, expected = [], {}
+    for ch in (1, 2):
+        for code in blocks:
+            tk = acquire.Take(code, ch, "2026-12-20 11:11:11", channel=ch, brightness=40)
+            p = ChannelPipeline(ch, hw.geometry(wavelengths_nm=wl), wl=wl, rho=RHO,
+                                need=6, kb_calibrated=False, timebase=TimeBase())
+            for cycle in range(8):
+                for slot, w in enumerate([0, *acquire.WLS]):
+                    t = cycle * 2.2 + (2 * slot - 2 + ch) * .2 if slot else cycle * 2.2
+                    for r in (4., 3.):
+                        if cycle == 0 and w == 770 and r == 4:
+                            continue
+                        raw = 1000 + 15 * t
+                        if w:
+                            raw += 100000 if r == 3 else 10000 * ch
+                            if cycle == 2 and w == 810 and r == 4:
+                                raw += 8000
+                        clip = int((cycle == 4 and not w and r == 3) or w == 950)
+                        tk.frames.append((w, r, raw, -123 if w else None))
+                        tk.slot_info.append((cycle, t, clip, clip))
+                        tk.mean[w, r], tk.std[w, r], tk.count[w, r] = raw, 1, 6
+                        p.feed(Frame(w, r, raw, ch, b"", t, cycle, sample_count=100,
+                                     clipped_count=clip, clipped_after_skip=clip), 6)
+            expected[ch] = p.last_I
+            takes.append(tk)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    with tempfile.TemporaryDirectory() as td:
+        directory = Path(td)
+        for name in ("一", "二"):
+            acquire.write_workbook(directory / f"标定采集_{name}.xlsx", takes)
+        cals = []
+        for ch in (1, 2):
+            data = load_measurements(directory, ch, wl, set(blocks), 6)
+            _check(f"31 通道{ch} 累积表去重、缺档、双暗削顶、联合 MAD 与在线一致",
+                   len(data.records) == len(blocks)
+                   and all(rec["clipped_cycles"] == 2 and rec["incomplete_cycles"] == 1
+                           and rec["kept_cycles"] == 3 for rec in data.records)
+                   and np.allclose(data.intensities["A2"], expected[ch])
+                   and np.allclose(expected[ch], [100000., 10000. * ch]))
+            out = directory / f"ch{ch}.json"
+            with redirect_stdout(io.StringIO()):
+                rc = run_srs_v1.main(["--data", td, "--channel", str(ch), "--exclude", "B3",
+                                      "--window", "6", "--emit-cal", str(out)])
+            cal = online.Calibration.load(out)
+            cals.append(cal)
+            _check(f"31 通道{ch} 旧入口生成 JSON 和验证报告", rc == 0
+                   and run_srs_v1.main is calibrate_srs.main and out.with_suffix(".md").is_file()
+                   and cal.channel == ch and cal.doc["source_blocks"] == ["A2", "A3"]
+                   and np.array_equal(cal.wavelengths_nm, wl) and cal.calibrated)
+        win = online.OnlineWindow(cals[0], extra_calibrations=cals[1:], archive_dir=directory)
+        try:
+            win.cmb_chan.setCurrentIndex(1)
+            _check("31 两套 G 按通道分配，未标通道不借用",
+                   not np.allclose(cals[0].gain, cals[1].gain)
+                   and all(np.array_equal(win._pipe_for(c.channel).geom.gain_correction, c.gain)
+                           for c in cals)
+                   and "通道 2" in win.lbl_cal.text()
+                   and win._pipe_for(3).geom.gain_correction is None)
+        finally:
+            win.close()
+
+
+def t32_brightness_enter():
+    """实际 Qt 键盘事件 + 内存串口，不打开硬件。"""
+    from unittest.mock import Mock
+    from PyQt5 import QtCore, QtTest, QtWidgets
+    from srs_cal.acquire import MainWindow
+    from srs_cal.dual_raw_view import DualRawViewer
+    from srs_cal.protocol import build_cmd
+    from srs_cal.serial_io import BRIGHTNESS_SETTLE_MS
+    print("\n[32] 光强框回车发送")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    for cls in (MainWindow, DualRawViewer):
+        win = cls()
+        try:
+            viewer = isinstance(win, DualRawViewer)
+            if viewer:
+                win._enable_brightness(True)
+                win.channel.setCurrentIndex(1)
+                win.spn_frames.setValue(75)
+            win.worker = worker = Mock()
+            worker.isRunning.return_value = True
+            sb = win.spn_bright
+            sb.selectAll()
+            QtTest.QTest.keyClicks(sb, "23")
+            _check(f"32 {cls.__name__} 输入途中不发", not worker.send.called)
+            count = 75 if viewer else 50
+            cmd = build_cmd(True, 23, 2 if viewer else 1, count)
+            QtTest.QTest.keyClick(sb, QtCore.Qt.Key_Return)
+            _check(f"32 {cls.__name__} 主键盘回车立即发一次", worker.send.call_count == 1
+                   and worker.send.call_args[0][0] == cmd and cmd[7] == count
+                   and cmd[8:25] == bytes(17) and cmd[25] == sum(cmd[2:25]) % 256)
+            QtTest.QTest.keyClick(sb, QtCore.Qt.Key_Enter)
+            _check(f"32 {cls.__name__} 同值小键盘回车也能重发，且无延迟补发",
+                   worker.send.call_count == 2 and worker.send.call_args[0][0] == cmd
+                   and (viewer or not win._bright_timer.isActive()))
+            if viewer:
+                win._on_command_written(cmd)
+                _check("32 波形窗口显示实际写入和光强无回读",
+                       "已写入串口" in win.info.text() and "光强无回读" in win.info.text())
+            else:
+                sb.stepUp()
+                _check("32 箭头调光的延时与档位数值无关",
+                       win._bright_timer.isActive() and win._bright_timer.interval() == BRIGHTNESS_SETTLE_MS)
+                win._bright_timer.stop()
+                win.capturing = "A2"
+                QtTest.QTest.keyClick(sb, QtCore.Qt.Key_Return)
+                _check("32 标定采集中回车不能改光强", worker.send.call_count == 2)
+                win.capturing = None
+        finally:
+            win.worker = None
+            win.close()
+
+
+def t33_dual_means():
+    """档内分组、滑动窗口、显示与串口隔离。"""
+    from unittest.mock import Mock
+    from PyQt5 import QtWidgets
+    from srs_cal.dual_raw_view import (DualRawViewer, Traces, design_filter, feed_pairs,
+                                       mean_steps, slot_means)
+    from srs_cal.protocol import FrameStream, WIRE_GROUPED, STATUS_WAITING, build_grouped_frame
+
+    print("\n[33] 每 10 帧分组显示")
+    st = FrameStream(wire_format=WIRE_GROUPED)
+    traces = {ch: Traces() for ch in (1, 2)}
+    data = bytearray()
+    for i in range(50):
+        data.extend(build_grouped_frame(670, 30 + i, 400 - i, 1))
+        data.extend(build_grouped_frame(0, -20, -10, 2, status=STATUS_WAITING))
+    frames = st.feed(data)
+    feed_pairs(traces, frames[:36])
+    _check("33 还差一帧时不提前给值", slot_means(traces[1], 100)[1].shape == (2, 0))
+    feed_pairs(traces, frames[36:])
+    centers, means = slot_means(traces[1], 100)
+    _check("33 两通道、两端独立，50 帧各有 5 个不重叠的均值",
+           np.array_equal(centers, np.arange(-44.5, 0, 10))
+           and np.array_equal(means, [np.arange(395.5, 350, -10), np.arange(34.5, 80, 10)])
+           and np.array_equal(slot_means(traces[2], 100)[1], [[-10] * 5, [-20] * 5]))
+    x, y = slot_means(traces[1], 23)
+    _check("33 窗口截到组内时保留原来的分组和位置",
+           np.array_equal(x, centers[-3:]) and np.array_equal(y, means[:, -3:]))
+    packets = (build_grouped_frame(0, 9, 3, 1, status=STATUS_WAITING) * 13
+               + build_grouped_frame(0, 8, 2, 1) * 7 + build_grouped_frame(810, 7, 1, 1) * 10)
+    feed_pairs(traces, st.feed(packets))
+    x, y = slot_means(traces[1], 100)
+    sx, sy = mean_steps(x, y)
+    _check("33 等待、全灭、亮档不混合，不足 10 帧的位置断线",
+           y.shape == (2, 7) and np.array_equal(y[:, -2:], [[3, 1], [9, 7]])
+           and np.array_equal(x[-2:], [-24.5, -4.5]) and len(sx) == 15
+           and np.isnan(sy[:, -3]).all() and np.all(sy[:, -1] == [1, 7]))
+    traces[1].set_filter(design_filter("notch", 50, 70, 5))
+    fx, fy = slot_means(traces[1], 100)
+    _check("33 先连续滤波再分组，均值与滤波结果一致",
+           np.array_equal(fx, x)
+           and np.allclose(np.mean(list(traces[1].filtered)[-10:], axis=0), fy[:, -1]))
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    win = DualRawViewer()
+    try:
+        worker = win.worker = Mock()
+        win.on_frames(frames)
+        win.refresh()
+        panel = win.panels[0]
+        psd = panel.raw_psd.getData()[1].copy()
+        raw = panel.curve.getData()[1].copy()
+        win.pause.setChecked(True)
+        win.on_frames(st.feed(packets))
+        win.mean_toggle.setChecked(True)
+        win.refresh()
+        _check("33 暂停显示仍能切换平均，保留原始频谱，不发命令",
+               np.array_equal(panel.curve.getData()[1], np.repeat(means[0], 2))
+               and np.array_equal(panel.raw_psd.getData()[1], psd)
+               and "每 10 帧平均" in win.info.text() and not worker.send.called)
+        win.mean_toggle.setChecked(False)
+        win.refresh()
+        _check("33 关闭平均恢复原始样本", np.array_equal(panel.curve.getData()[1], raw))
+        win.pause.setChecked(False)
+        win.refresh()
+        _check("33 恢复时显示暂停期间收到的样本", len(panel.curve.getData()[1]) == 80)
+        win.mean_toggle.setChecked(True)
+        win.on_frames(st.feed(build_grouped_frame(850, 20, 30, 1) * 9))
+        win.refresh()
+        _check("33 刚换波长不沿用上档读数", "等待满 10 帧" in panel.status.text())
+        win.on_frames(st.feed(build_grouped_frame(850, 20, 30, 1)))
+        win.refresh()
+        _check("33 满组立即显示本档数值", "本档最新均值 30.0" in panel.status.text())
+    finally:
+        win.worker = None
+        win.close()
+
+
+def t34_acquire_slots():
+    """使用 Qt 信号和协议帧验证采集窗口，不打开真实串口。"""
+    import tempfile
+    from unittest.mock import patch
+    from PyQt5 import QtCore, QtTest, QtWidgets
+    from srs_cal import acquire, calibration_data, robust
+    from srs_cal.protocol import FrameStream, WIRE_GROUPED, build_cmd, build_grouped_frame
+    print("\n[34] 标定采集可调档长")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    win = acquire.MainWindow()
+    win.chk_print.setChecked(False)
+    win.cmb_port.clear()
+    win.cmb_port.addItem("TEST", "TEST")
+    win.cmb_chan.setCurrentIndex(1)
+    try:
+        with patch.object(acquire.SerialWorker, "start"), patch.object(acquire.SerialWorker, "send") as send:
+            win.btn_conn.click()
+            _check("34 串口打开前不发送，禁止切换通道", not send.called and not win.cmb_chan.isEnabled())
+            win.worker.statusMsg.emit("已连接 TEST")
+            win.worker.statusMsg.emit("已连接 TEST")
+            _check("34 通道 2 连接只发一次光强 50、每档 50 帧",
+                   send.call_count == 1 and send.call_args[0][0] == build_cmd(True, 50, 2, 50)
+                   and win.lbl_slot_duration.text() == "100 ms / 档" and not win._bright_timer.isActive())
+            sb = win.spn_slot_frames
+            sb.selectAll()
+            QtTest.QTest.keyClicks(sb, "75")
+            QtTest.QTest.keyClick(sb, QtCore.Qt.Key_Return)
+            _check("34 帧数回车立即发一次，不改变采集总量",
+                   send.call_count == 2 and send.call_args[0][0] == build_cmd(True, 50, 2, 75)
+                   and not win._bright_timer.isActive() and win.spn_frames.value() == acquire.DEFAULT_FRAMES
+                   and win.slot_frames() == win._burst.slot_frames == 75)
+            win.spn_bright.setValue(30)
+            QtTest.QTest.keyClick(win.spn_bright, QtCore.Qt.Key_Return)
+            win.cmb_chan.setCurrentIndex(0)
+            win.spn_bright.setValue(100)
+            sb.setValue(60)
+            QtTest.QTest.keyClick(sb, QtCore.Qt.Key_Return)
+            _check("34 两通道分别下发自己的光强和帧数",
+                   send.call_count == 4 and send.call_args_list[-2][0][0] == build_cmd(True, 30, 2, 75)
+                   and send.call_args[0][0] == build_cmd(True, 100, 1, 60))
+            win.chk_ch[2].setChecked(False)
+            _check("34 开关使用目标通道档长，不改变当前档长",
+                   send.call_args[0][0] == build_cmd(False, 0, 2, 75)
+                   and win.slot_frames() == 60 and win.gear_in_effect() == 100)
+            sb.stepUp()
+            win.spn_bright.stepUp()
+            win.cmb_chan.setCurrentIndex(1)
+            QtTest.QTest.qWait(acquire.BRIGHTNESS_SETTLE_MS + 100)
+            _check("34 换回已停止的通道 2 只恢复显示，延时结束后不写入",
+                   send.call_count == 5 and not win.chk_ch[2].isChecked()
+                   and win.spn_bright.value() == 30 and win.lbl_gearhex.text() == "= 0x1E"
+                   and sb.value() == 75 and win.lbl_slot_duration.text() == "150 ms / 档")
+            win.cmb_chan.setCurrentIndex(0)
+            _check("34 快速切换后保留最近已发的光强和帧数",
+                   win.spn_bright.value() == 100 and sb.value() == 60 and send.call_count == 5)
+            win.btn_cmd_ch2.click()
+            _check("34 快捷启动通道 2 恢复 30 档和 75 帧，只发一条",
+                   send.call_count == 6 and send.call_args[0][0] == build_cmd(True, 30, 2, 75)
+                   and win.channel() == 2 and win.spn_bright.value() == 30 and sb.value() == 75)
+            win.spn_bright.stepUp()
+            win.chk_ch[2].setChecked(False)
+            _check("34 关闭通道取消延迟调光", not win._bright_timer.isActive())
+            win.chk_ch[2].setChecked(True)
+            _check("34 开关启动保留记忆设置", send.call_count == 8
+                   and send.call_args[0][0] == build_cmd(True, 30, 2, 75))
+            win.btn_conn.click()
+            win.btn_conn.click()
+            send.reset_mock()
+            win.worker.statusMsg.emit("已连接 TEST")
+            _check("34 重连恢复 50 帧，仅发送一次",
+                   send.call_count == 1 and send.call_args[0][0] == build_cmd(True, 50, 2, 50))
+            win.spn_frames.setValue(30)
+            win.start_capture("A2")
+            _check("34 采集中锁定光强和每档帧数", not sb.isEnabled() and not win.spn_bright.isEnabled())
+            stream = FrameStream(wire_format=WIRE_GROUPED)
+            stream.set_slot_frames(2, 50)
+            for cycle in range(4):
+                for i, wl in enumerate([0, *acquire.WLS]):
+                    # 首 10 帧过渡，第二组出现尖峰，剩余三组为相同的有效光强。
+                    raw = build_grouped_frame(wl, 99999, 99999, 2) * 10
+                    good = build_grouped_frame(wl, 100 + 6000 * i, 200 + 60000 * i, 2) * 10
+                    spike = build_grouped_frame(wl, 400000, 400000, 2) * 10
+                    win.on_frames(stream.feed(raw + good + spike + good * 2, t_host=cycle + i / 10))
+            tk = win.takes[0]
+            _check("34 50 帧去首 10 帧，后 4 组剔除异常，扣暗并入库",
+                   tk.slot_frames == 50 and tk.complete() and tk.mean[670., 4.] == 6000
+                   and tk.mean[670., 3.] == 60000 and sb.isEnabled())
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "标定采集_50.xlsx"
+                acquire.write_workbook(p, [tk])
+                data = calibration_data.load_measurements(p.parent, 2, (770., 810., 850.), ["A2"], 2)
+                _check("34 50 帧表可回放，保存实际档长、取样方式和光强",
+                       data.burst_method == "slot50-skip10-group10-mad5" and not data.warnings
+                       and data.records[0]["slot_frames"] == 50 and data.records[0]["brightness_gear"] == 50
+                       and np.allclose(data.intensities["A2"][0], [120000, 12000]))
+                sb.setValue(100)
+                win.spn_frames.setValue(30)
+                win.start_capture("A3")
+                stream.set_slot_frames(2, 100)
+                for cycle in range(4):
+                    for i, wl in enumerate([0, *acquire.WLS]):
+                        head = build_grouped_frame(wl, 99999, 99999, 2) * 40
+                        tail = build_grouped_frame(wl, 100 + 6000 * i, 200 + 60000 * i, 2) * 60
+                        win.on_frames(stream.feed(head + tail, t_host=4 + cycle + i / 10))
+                acquire.write_workbook(p, win.takes)
+                data = calibration_data.load_measurements(p.parent, 2, (770., 810., 850.), ["A3"], 2)
+                _check("34 同一文件中可单独选取 100 帧记录，保持原处理方式",
+                       data.burst_method == robust.BURST_METHOD and data.records[0]["slot_frames"] == 100
+                       and any("--slot-frames 100" in warning for warning in data.warnings)
+                       and np.allclose(data.intensities["A3"][0], [120000, 12000]))
+                try:
+                    calibration_data.load_measurements(p.parent, 2, (770., 810., 850.), ["A2", "A3"], 2)
+                except ValueError as exc:
+                    _check("34 拦截跨档长混合标定", "每档帧数" in str(exc))
+                else:
+                    _check("34 拦截跨档长混合标定", False)
+            win.btn_conn.click()
+    finally:
+        win.close()
+
+    valid = True
+    for n in range(10, 201):
+        skip, group = robust.burst_sizes(n)
+        burst = robust.BurstAggregator(slot_frames=n)
+        out = []
+        stream = FrameStream(wire_format=WIRE_GROUPED)
+        packet = build_grouped_frame(0, 100, 200) * n + build_grouped_frame(670, 300, 400)
+        for f in stream.feed(packet):
+            out.extend(burst.feed(f))
+        valid &= (0 <= skip <= n - group and (n - skip) % group == 0
+                  and [f.adc for f in out] == [100, 200] and all(f.sample_count == n for f in out))
+    _check("34 10～200 帧逐档检查，档尾分组完整，长档不截断", valid)
+
+
+def t35_online_slots():
+    """在线指令、每组分档、标定检查与归档都使用同一档长。"""
+    import tempfile
+    from unittest.mock import patch
+    from PyQt5 import QtCore, QtTest, QtWidgets
+    from srs_cal import archive, online, robust
+    from srs_cal.protocol import build_cmd, build_grouped_frame, STATUS_ACTIVE, STATUS_WAITING
+
+    print("\n[35] 在线与标定采集统一档长")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    cal = online.Calibration(dict(channel=1, wavelengths_nm=[770, 810, 850],
+                                  gain_correction=[0., 0., 0.], burst_method=robust.burst_method(50),
+                                  calibration_cycle_method=robust.CYCLE_METHOD),
+                             wavelengths_nm=hw.DESKTOP_SRS_NM)
+    with tempfile.TemporaryDirectory() as td, patch.object(online.SerialWorker, "start"), \
+            patch.object(online.SerialWorker, "send") as send:
+        win = online.OnlineWindow(cal, archive_dir=td)
+        win.cmb_port.clear()
+        win.cmb_port.addItem("TEST", "TEST")
+        try:
+            win.btn_conn.click()
+            worker = win.worker
+            sb = win.spn_slot_frames
+            _check("35 打开前不发送并锁定通道和帧数",
+                   not send.called and not win.cmb_chan.isEnabled() and not sb.isEnabled())
+            worker.statusMsg.emit("已连接 TEST")
+            worker.statusMsg.emit("已连接 TEST")
+            _check("35 连接成功仅向当前通道发送一次光强 50、档长 50",
+                   send.call_count == 1 and send.call_args[0][0] == build_cmd(True, 50, 1, 50)
+                   and sb.isEnabled() and (sb.minimum(), sb.value(), sb.maximum()) == (10, 50, 200)
+                   and "100 ms" in win.lbl_slot_duration.text()
+                   and not win._bright_timer.isActive() and win.cmb_chan.isEnabled()
+                   and "每档 50 帧" in win.lbl_cal.text() and "跳过前10帧" in win.lbl_cal.text()
+                   and "未确认" not in win.lbl_cal.text())
+            win.spn_avg.setValue(2)
+            for cycle in range(4):
+                for j in range(11):
+                    packet = b""
+                    for ch in (1, 2):
+                        # 另一组点亮时给出很高的等待值，误扣等待档会使结果完全错误。
+                        dark = ch * 1000
+                        if j == 0:
+                            packet += build_grouped_frame(0, dark, dark, ch)
+                        elif j % 2 == ch % 2:
+                            wl = (670, 770, 810, 850, 950)[(j - 1) // 2]
+                            packet += build_grouped_frame(wl, dark + ch * 10000, dark + ch * 70000,
+                                                          ch, status=STATUS_ACTIVE)
+                        else:
+                            packet += build_grouped_frame(0, 7000000, 7000000, ch, status=STATUS_WAITING)
+                    worker.framesReady.emit(worker.stream.feed(packet * 50, t_host=cycle * 1.1 + j * .1))
+            win._tick_rate()
+            _check("35 两组独立分档和扣暗，未主动发指令的通道也按 50 帧计时",
+                   not worker.stream.n_short_cycles and worker.stream.frames_per_cycle == 1100
+                   and "2.2 s" in win.lbl_avg.text()
+                   and all(win.pipes[c].last_n == 2 and not win.pipes[c]._burst.n_incomplete
+                           and np.array_equal(win.pipes[c].last_I, [[70000*c, 10000*c]] * 3)
+                           for c in (1, 2)))
+            win._stop_record()
+            path = next(Path(td).glob("*.srsraw"))
+            header = archive.read_header(path)
+            _check("35 标定方法和在线归档一致，每通道每轮 300 个非等待物理帧",
+                   header["slot_frames"] == 50 and header["frames_per_cycle"] == 300
+                   and header["burst_method"] == cal.doc["burst_method"]
+                   and header["cycle_method"] == robust.MEAN_CLIP_CYCLE_METHOD
+                   and header["clip_policy"] == "group_mean"
+                   and header["include_clipped_in_derived"] is True
+                   and len(list(archive.read_records(path))) == 4400)
+            win._reset()
+            win._on_frames(archive.replay(path))
+            _check("35 清屏保留 50 帧设置，归档回放能重新合成两组净值",
+                   all(np.array_equal(win.pipes[c].last_I, [[70000*c, 10000*c]] * 3) for c in (1, 2)))
+            win.cmb_chan.setCurrentIndex(1)
+            win.spn_bright.selectAll()
+            QtTest.QTest.keyClicks(win.spn_bright, "35")
+            QtTest.QTest.keyClick(win.spn_bright, QtCore.Qt.Key_Return)
+            _check("35 回车立即发送一次，换档只清掉通道 2",
+                   send.call_count == 2 and send.call_args[0][0] == build_cmd(True, 35, 2, 50)
+                   and not win._bright_timer.isActive() and win.pipes[1].last_n == 2
+                   and win.pipes[2].last_n == 0 and win.pipes[2]._burst.slot_frames == 50)
+            win.spn_bright.stepUp()
+            win.chk_ch[2].setChecked(False)
+            win.btn_cmd_ch2.click()
+            _check("35 关闭时取消延迟调光，快捷启动记住本组光强和档长",
+                   send.call_count == 4 and not win._bright_timer.isActive()
+                   and [c.args[0] for c in send.call_args_list[-2:]] ==
+                   [build_cmd(False, 0, 2, 50), build_cmd(True, 35, 2, 50)])
+
+            win._start_record()
+            before = win.archive
+            sb.selectAll()
+            QtTest.QTest.keyClicks(sb, "100")
+            QtTest.QTest.keyClick(sb, QtCore.Qt.Key_Return)
+            cmd = build_cmd(True, 35, 2, 100)
+            _check("35 回车改帧数仅重建本通道，光强不变也轮转归档",
+                   send.call_count == 5 and send.call_args.args[0] == cmd
+                   and "等待写入" in win.lbl_tx.text() and not win._bright_timer.isActive()
+                   and win.pipe._burst.slot_frames == win.slot_frames == 100
+                   and win.pipes[1].last_n == 2 and win.archive is not before
+                   and "200 ms" in win.lbl_slot_duration.text() and "跳过前40帧" in win.lbl_cal.text())
+            worker.stream.set_slot_frames(2, 100)
+            worker.commandWritten.emit(cmd)
+            _check("35 串口完整写入后显示目标通道、光强和帧数",
+                   all(t in win.lbl_tx.text() for t in ("已写入", "通道 2", "光强 35", "100 帧")))
+            data = b"".join(build_grouped_frame(0, ch, 2*ch, ch) * n
+                            for ch, n in ((1, 50), (2, 100)))
+            worker.framesReady.emit(worker.stream.feed(data))
+            win._stop_record()
+            mixed = next(f for f in Path(td).glob("*.srsraw") if f != path)
+            h = archive.read_header(mixed)
+            stream = archive.FrameStream(wire_format=worker.stream.wire_format)
+            with patch.object(archive, "FrameStream", return_value=stream), \
+                    patch.object(stream, "set_slot_frames", wraps=stream.set_slot_frames) as restore:
+                frames = archive.replay(mixed)
+            _check("35 归档保留原单值字段，并按通道复原档长",
+                   h["slot_frames"] == 100 and h["slot_frames_by_channel"]["1"] == 50
+                   and h["burst_method_by_channel"]["2"] == robust.burst_method(100)
+                   and len(frames) == 300 and dict(c.args for c in restore.call_args_list) ==
+                   {1: 50, 2: 100, 3: 50, 4: 50})
+            sb.stepDown()
+            win.cmb_chan.setCurrentIndex(0)
+            _check("35 切换查看取消待发帧数，恢复本通道控件",
+                   not win._bright_timer.isActive() and sb.value() == win.slot_frames == 50
+                   and "100 ms" in win.lbl_slot_duration.text() and send.call_count == 5)
+            win.chk_ch[2].setChecked(False)
+            win.chk_ch[2].setChecked(True)
+            _check("35 操作另一通道开关沿用该通道的帧数",
+                   [c.args[0] for c in send.call_args_list[-2:]] ==
+                   [build_cmd(False, 0, 2, 100), build_cmd(True, 35, 2, 100)] and sb.value() == 50)
+            win.spn_bright.setValue(31)
+            sb.setValue(60)
+            sb.setValue(70)
+            QtTest.QTest.qWait(online.BRIGHTNESS_SETTLE_MS + 120)
+            _check("35 连调光强和帧数只发最终组合，独立分档",
+                   send.call_count == 8 and send.call_args.args[0] == build_cmd(True, 31, 1, 70)
+                   and win.pipes[1]._burst.slot_frames == 70 and win.pipes[2]._burst.slot_frames == 100)
+            win.cmb_chan.setCurrentIndex(1)
+            _check("35 切回通道 2 恢复上次参数，不再下发",
+                   sb.value() == 100 and win.spn_bright.value() == 35
+                   and send.call_count == 8 and not win._bright_timer.isActive())
+            win.btn_conn.click()
+            win.btn_conn.click()
+            worker.statusMsg.emit("已连接 TEST")
+            win.worker.statusMsg.emit("已连接 TEST")
+            _check("35 重连仅启动当前通道，恢复默认光强和帧数，丢弃原连接状态及旧窗口",
+                   send.call_count == 9 and send.call_args[0][0] == build_cmd(True, 50, 2, 50)
+                   and [c for c, cb in win.chk_ch.items() if cb.isChecked()] == [2]
+                   and sb.value() == 50 and all(not p.last_n and not p.n_frames
+                       and p._burst.slot_frames == 50 for p in win.pipes.values()))
+        finally:
+            win.close()
+
+        other = online.OnlineWindow(cal, archive_dir=td, slot_frames=100)
+        try:
+            other.cmb_port.addItem("TEST", "TEST")
+            other.auto_port, other.auto_gear = "TEST", 28
+            send.reset_mock()
+            other._autostart()
+            other.worker.statusMsg.emit("已连接 TEST")
+            other.btn_cmd_ch2.click()
+            other.btn_cmd_stop.click()
+            _check("35 指定 100 帧时各入口、处理链和标定差异提示一致",
+                   [c.args[0] for c in send.call_args_list] ==
+                   [build_cmd(True, 28, 1, 100), build_cmd(True, 50, 2, 100), build_cmd(False, 0, 1, 100)]
+                   and all(p._burst.slot_frames == 100 for p in other.pipes.values())
+                   and "跳过前40帧" in other.lbl_cal.text() and "未确认" in other.lbl_cal.text())
+        finally:
+            other.close()
+
+
+def t36_online_mean_clipping():
+    """从原始分组帧测试组均值判定、共享暗档、历史告警和严格模式。"""
+    from dataclasses import replace
+    from PyQt5 import QtWidgets
+    from srs_cal import online, robust, protocol
+
+    print("\n[36] 在线实验模式保留逐帧削顶证据")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    cal = online.Calibration.load(online.CAL_DIR / online.DEFAULT_CAL)
+    maximum = protocol.ADC_FULL_SCALE
+    minimum = -maximum - 1
+    net = {0: (0, 0), 770: (1771824, 574660), 810: (1775736, 602149),
+           850: (1914912, 683481)}
+
+    def packets(wave, indices, rail=maximum):
+        stream = protocol.FrameStream(wire_format=protocol.WIRE_GROUPED)
+        stream.set_slot_frames(1, 50)
+        frames = []
+        # 第 1 轮（从 0 起）制造削顶。只改远端，四轮中间的暗档会参与两次插值。
+        for cycle in range(4):
+            for j, w in enumerate((0, 670, 770, 810, 850, 950)):
+                near, far = net.get(w, (50000, 10000))
+                status = protocol.STATUS_ACTIVE if w else protocol.STATUS_ZERO
+                good = protocol.build_grouped_frame(w, far, near, 1, status=status)
+                raw = good * 50
+                if cycle == 1 and w == wave:
+                    bad = protocol.build_grouped_frame(w, rail, near, 1, status=status)
+                    raw = b"".join(bad if i in indices else good for i in range(50))
+                frames.extend(stream.feed(raw, t_host=cycle * .6 + j * .1))
+        return frames
+
+    win = online.OnlineWindow(cal)
+    strict = online.OnlineWindow(cal, mean_clip=False)
+    try:
+        for ui in (win, strict):
+            ui.spn_avg.setValue(2)
+        p = win.pipe
+        partial = packets(770, [19])
+        # 收齐两轮和第三轮的左暗档。等到 670 档开始，前一暗档才会封口。
+        head = 2 * (2 * 6 + 2) * 50
+        for ui in (win, strict):
+            ui._on_frames(partial[:head])
+            ui._refresh()
+        _check("36 单帧触顶时实验模式保留试算，严格模式排除对应轮",
+               p.last_n == 2 and p.untrusted_toi and np.isfinite(p.last_res.toi)
+               and strict.pipe.last_n == 1 and strict.pipe.last_clipped_cycles == 1
+               and not strict.pipe.untrusted_toi)
+        _check("36 显示原始削顶率和红点，试算更新基线、THI 和吸收系数",
+               p.last_raw_clipped == 1 and p.last_raw_samples == 720
+               and "不可信" in win.lbl_sub.text() and "0.14%" in win.lbl_sub.text()
+               and len(win.c_clip_ch[1].getData()[0]) == 1 and win.cells["thi_abs"].text() != "—"
+               and np.isfinite(p.thi_hist[-1]) and all(np.isfinite(m[-1]) for m in p.mua_hist.values())
+               and p.bl.state.n_have == 1 and not p.auc_hist)
+        _check("36 试算时基线栏显示采集进度和削顶告警，悬停可查来源",
+               "采集中 1/20" in win.lbl_bl.text() and "基线含削顶" in win.lbl_bl.text()
+               and "770nm/4cm" in win.lbl_sub.toolTip() and "暂停" not in win.lbl_sub.text())
+        p.bl.n = 2  # 缩短测试基线，第二个干净点到达时完成采集
+        win.spn_avg.setValue(1)
+        win._on_frames(partial[head:])
+        win._refresh()
+        _check("36 受影响的轮移出窗口，保留历史红点和基线、AUC 标志",
+               not p.untrusted_toi and p.last_raw_clipped == 0 and p.bl.baseline is not None
+               and "基线含削顶" in win.lbl_bl.text() and "AUC 含削顶" in win.lbl_auc.text()
+               and "削顶" not in win.lbl_sub.toolTip()
+               and list(p.untrusted_hist) == [True, False] and len(win.c_clip_ch[1].getData()[0]) == 1)
+        _check("36 实验基线建立后相对量和 AUC 均有读数",
+               p.last_derived is not None and all(np.isfinite(v[-1]) for v in p.d_hist.values())
+               and all(label.text() != "—" for label in win.cells.values())
+               and len(p.auc_hist) == 1)
+        win._on_capture()
+        _check("36 重抓基线不清除 AUC 记录的削顶标志",
+               not p.baseline_has_clipping and p.auc_has_clipping)
+        win._on_auc_reset()
+        _check("36 复位 AUC 后无参考点时清除削顶标志",
+               not p.auc_has_clipping and p.bl.auc.ref_toi is None)
+        win.spn_avg.setValue(2)
+
+        def replay(wave, indices, rail=maximum):
+            p.reset()
+            win._on_frames(packets(wave, indices, rail)[:head])
+            win._refresh()
+
+        replay(0, [13])
+        _check("36 共用灭灯只计一次原始削顶，影响相邻两轮",
+               p.last_raw_clipped == 1 and p.last_raw_samples == 720 and p.untrusted_toi
+               and p.last_clipped_cycles == 0 and p.last_n == 2)
+        p.bl.n = 2
+        win._on_frames(packets(0, [13])[head:])
+        win._refresh()
+        _check("36 持续削顶时试算基线、相对量与 AUC 均更新",
+               p.untrusted_toi and p.baseline_has_clipping and p.auc_has_clipping
+               and p.last_derived is not None and np.isfinite(p.auc_hist[-1]))
+        # 模拟一次低于警戒线的有限试算值，检查确实积分而非固定显示零。
+        p.update_derived(replace(p.last_res, toi=p.bl.auc.threshold - 2), p.last_I, p.tb.now() + 1)
+        _check("36 削顶试算值低于警戒线时能累计 AUC",
+               np.isclose(p.auc_hist[-1], 2 / 60) and np.isclose(p.bl.auc.seconds, 1))
+        win._on_auc_reset()
+        _check("36 复位仍使用含削顶数据的参考基线时保留 AUC 警告",
+               p.auc_has_clipping and p.bl.auc.seconds == 0)
+        replay(0, range(10, 20), minimum)
+        _check("36 共用灭灯整组触底时两轮都剔除，无试算值",
+               p.last_raw_clipped == 10 and p.last_clipped_cycles == 2 and p.last_n == 0
+               and np.isnan(p.last_res.toi) and win.lbl_toi.text() == "—"
+               and not p.bl.state.n_have and not p.baseline_has_clipping and not p.auc_has_clipping)
+        replay(810, range(30, 40))
+        _check("36 亮档单组全触顶在 MAD 前判定，只排除该轮",
+               p.last_clipped_cycles == 1 and not p.untrusted_toi
+               and np.array_equal(p.last_keep, [True, False]))
+        replay(770, range(10))
+        _check("36 仅切换段削顶只提示，仍可正常计算",
+               p.last_n == 2 and not p.untrusted_toi and p.last_raw_clipped == 0
+               and any("仅切换段" in q.text for q in p.last_qflags))
+        replay(950, range(50))
+        _check("36 未参与反演的波长削顶不影响判断",
+               p.last_n == 2 and not p.untrusted_toi and not p.last_raw_clipped
+               and not any(q.code == "adc_clip" for q in p.last_qflags))
+        agg = robust.BurstAggregator(slot_frames=50)
+        old = [replace(slot, clipped_groups=None)
+               for f in partial[:head] for slot in agg.feed(f)]
+        p.reset()
+        win._on_frames(old)
+        _check("36 缺少逐组信息的旧档均值仍按原始削顶排除",
+               p.last_n == 1 and p.last_clipped_cycles == 1 and not p.untrusted_toi)
+    finally:
+        win.close()
+        strict.close()
+
+
 def main() -> int:
     print("=" * 72)
     print("srs_cal 自检 —— 新硬件 (670/770/810/850 nm, ρ=3.0/4.0 cm)")
@@ -3312,7 +4452,9 @@ def main() -> int:
                t19_online_ui, t20_acquire_channel,
                t21_multichannel_pipelines, t22_decoder_standalone,
                t23_android_bundle, t24_paired_protocol, t25_filter_view,
-               t26_joint_cycles):
+               t26_joint_cycles, t27_serial_contract, t28_grouped_protocol, t29_grouped_waiting,
+               t30_command_slots, t31_calibration_replay, t32_brightness_enter, t33_dual_means,
+               t34_acquire_slots, t35_online_slots, t36_online_mean_clipping):
         fn()
     n_ok = sum(1 for _, ok in _RESULTS if ok)
     print("\n" + "=" * 72)

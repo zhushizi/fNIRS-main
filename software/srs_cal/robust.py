@@ -29,21 +29,45 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from srs_cal.quality import ADC_FULL_SCALE
+from srs_cal.protocol import (ADC_FULL_SCALE, SAMPLE_RATE_HZ, SAMPLES_PER_SLOT, SLOT_FRAMES_MAX,
+                              Frame, is_complete_slot, validate_slot_frames)
 
 MAD_K = 5.0          # 离群判据：|x − 中位| > MAD_K × MAD
 MIN_N = 4            # 少于这么多样本时 MAD 不可靠，退回均值
 
-# 250 Hz 下 5 帧覆盖一个 50 Hz 周期。前 20 帧是试用的切换保护区。
-BURST_SKIP = 20
-BURST_GROUP = 5
-BURST_METHOD = f"skip{BURST_SKIP}-group{BURST_GROUP}-mad{MAD_K:g}"
+def burst_sizes(slot_frames: int, rate: float = SAMPLE_RATE_HZ) -> tuple[int, int]:
+    """返回跳过帧数和组长。取档尾完整工频周期，零头留在切换段。"""
+    group = round(rate / 50)
+    # 长档沿用 80 ms 保护区。短档优先给 MAD 留 4 组，尽量跳过首个周期。
+    guard = min(round(rate * 0.080), max(group, slot_frames - MIN_N * group))
+    groups = max(1, (slot_frames - guard) // group)
+    return slot_frames - groups * group, group
+
+
+def burst_method(slot_frames: int) -> str:
+    skip, group = burst_sizes(slot_frames)
+    # 100 帧保留原标识，旧标定和在线参数仍能直接比对。
+    prefix = "" if slot_frames == SAMPLES_PER_SLOT else f"slot{slot_frames}-"
+    reducer = f"mad{MAD_K:g}" if slot_frames - skip >= MIN_N * group else "mean"
+    return f"{prefix}skip{skip}-group{group}-{reducer}"
+
+
+def burst_description(slot_frames: int) -> str:
+    skip, group = burst_sizes(slot_frames)
+    groups = (slot_frames - skip) // group
+    method = "按MAD剔除异常组后平均" if groups >= MIN_N else "不足4组，直接平均"
+    return f"每档跳过前{skip}帧，每{group}帧取均值，{method}"
+
+
+BURST_SKIP, BURST_GROUP = burst_sizes(SAMPLES_PER_SLOT)
+BURST_METHOD = burst_method(SAMPLES_PER_SLOT)
 CYCLE_METHOD = f"joint-mad{MAD_K:g}-positive-no-clip-v2"
-BURST_DESCRIPTION = f"每档跳过前{BURST_SKIP}帧，每{BURST_GROUP}帧取均值，按MAD剔除异常组后平均"
+MEAN_CLIP_CYCLE_METHOD = f"joint-mad{MAD_K:g}-positive-group-clip-experimental-v1"
+BURST_DESCRIPTION = burst_description(SAMPLES_PER_SLOT)
 
 
 @dataclass(frozen=True)
@@ -123,61 +147,77 @@ def aggregate(values, k: float = MAD_K) -> Aggregate:
                      int(kv.size), int(n - kv.size))
 
 
-class BurstAggregator:
-    """新版每档100帧合成一个值，再进入原有按扫描周期计数的链路。
+@dataclass
+class _PendingBurst:
+    """单通道、单探测器的当前档。超长档继续计数，缓存长度有上限。"""
 
-    按通道/距离独立缓存，档码或周期变化才封口，避免把超过100帧的
+    last: Frame
+    values: list = field(default_factory=list)
+    times: list = field(default_factory=list)
+    count: int = 0
+
+    def append(self, frame: Frame) -> None:
+        if self.count < SLOT_FRAMES_MAX:
+            self.values.append(frame.adc)
+            self.times.append(frame.t_host)
+        self.last = frame
+        self.count += 1
+
+
+class BurstAggregator:
+    """每个完整档合成一个值，再进入原有按扫描周期计数的链路。
+
+    按通道/距离独立缓存，档码或周期变化才封口，避免把超过设定长度的
     异常长档切成多个扫描周期。不完整的档丢弃并计数；旧帧原样通过。
     暗与信号用同一规则。时间和 sample_count 始终表示完整采集档。
     full_slot 仅用于回放对照，复现旧版对整档逐帧做 MAD 的结果。
     """
 
-    def __init__(self, *, full_slot: bool = False):
-        self._skip = 0 if full_slot else BURST_SKIP
-        self._group = 1 if full_slot else BURST_GROUP
-        self._pending = {}
+    def __init__(self, *, full_slot: bool = False, slot_frames: int = SAMPLES_PER_SLOT):
+        self.slot_frames = validate_slot_frames(slot_frames)
+        self._full_slot = full_slot
+        self._pending: dict[tuple[int, float], _PendingBurst] = {}
         self.n_incomplete = 0
         self.n_rejected = 0       # 被剔除的组所含样本数，不含固定跳过的部分
         self.n_clipped = 0        # 完整档内所有探测器样本，含切换保护区
         self.n_clipped_after_skip = 0
 
     def _finish(self, last, values, times):
+        skip, group = (0, 1) if self._full_slot else burst_sizes(
+            self.slot_frames, last.sample_rate_hz or SAMPLE_RATE_HZ)
         raw = np.asarray(values, dtype=float)
         clipped = (raw >= ADC_FULL_SCALE) | (raw <= -ADC_FULL_SCALE - 1)
         total = int(clipped.sum())
-        after = int(clipped[self._skip:].sum())
+        after = int(clipped[skip:].sum())
         self.n_clipped += total
         self.n_clipped_after_skip += after
-        # 档内不拆散 5 帧组，在线 SRS 根据取样段削顶标记排除整轮。
-        groups = raw[self._skip:].reshape(-1, self._group).mean(axis=1)
+        # 必须在 MAD 之前检查每一组，避免整组满量程被当作离群值抹掉。
+        groups = raw[skip:].reshape(-1, group).mean(axis=1)
+        clipped_groups = int(((groups >= ADC_FULL_SCALE) |
+                              (groups <= -ADC_FULL_SCALE - 1)).sum()) if after else 0
         ag = aggregate(groups)
-        self.n_rejected += ag.n_rejected * self._group
+        self.n_rejected += ag.n_rejected * group
         return replace(last, adc=ag.value, t_host=float(np.mean(times)),
                        sample_count=len(raw), clipped_count=total,
-                       clipped_after_skip=after)
+                       clipped_after_skip=after, clipped_groups=clipped_groups,
+                       used_sample_count=len(raw) - skip)
 
     def feed(self, f):
-        from srs_cal.protocol import WIRE_PAIRED, SAMPLES_PER_SLOT
-        if f.wire_format != WIRE_PAIRED or f.sample_count != 1:
+        if f.is_waiting:
+            # 只保留在原始波形与归档里，不能用作全灭参考或亮档样本。
+            return []
+        if not f.dual_detector or f.sample_count != 1:
             return [f]
         key = (f.channel, f.distance_cm)
-        identity = (f.cycle_id, f.wavelength_nm)
         pending = self._pending.get(key)
         out = []
-        if pending is not None and pending[0] != identity:
-            _, values, times, last, count = pending
-            if count == SAMPLES_PER_SLOT:
-                out.append(self._finish(last, values, times))
+        if pending is not None and pending.last.slot_key != f.slot_key:
+            if is_complete_slot(pending.count, self.slot_frames):
+                out.append(self._finish(pending.last, pending.values, pending.times))
             else:
                 self.n_incomplete += 1
             pending = None
         if pending is None:
-            pending = [identity, [], [], f, 0]
-            self._pending[key] = pending
-        # 异常固件一直不切档时也只存100个样本，长度仍计数以便拒绝整档。
-        if pending[4] < SAMPLES_PER_SLOT:
-            pending[1].append(f.adc)
-            pending[2].append(f.t_host)
-        pending[3] = f
-        pending[4] += 1
+            pending = self._pending[key] = _PendingBurst(f)
+        pending.append(f)
         return out

@@ -29,9 +29,9 @@ sys.path.insert(0, str(_HERE.parent))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from srs_cal.acquire import DEFAULT_PORT                      # noqa: E402
-from srs_cal.protocol import (PAIRED_FRAMES_PER_CYCLE as FRAMES_PER_CYCLE,
-                              DEFAULT_BAUD, FrameStream)  # noqa: E402
+from srs_cal.serial_io import DEFAULT_PORT, read_batch                      # noqa: E402
+from srs_cal.protocol import (DEFAULT_BAUD, DEFAULT_WIRE_FORMAT, FRAME_LEN,  # noqa: E402
+                              FrameStream)
 
 
 def run(port: str, baud: int, seconds: float) -> int:
@@ -50,28 +50,23 @@ def run(port: str, baud: int, seconds: float) -> int:
     print(f"真机时序验证　{port} @ {baud}　采 {seconds:.0f} 秒")
     print("=" * 72)
 
-    st = FrameStream(wire_format="paired")
+    st = FrameStream(wire_format=DEFAULT_WIRE_FORMAT)
     batch_sizes: list[int] = []       # 每次 feed 解出多少帧
     batch_times: list[float] = []     # 每次 feed 的 t_host
     cycle_first_t: dict[int, float] = {}
+    timing_channel = None
     t0 = time.perf_counter()
     try:
         while time.perf_counter() - t0 < seconds:
-            # ⚠️ 不要用 ser.read(4096)：它会阻塞到**超时**才返回，
-            #    时间戳因而晚于字节的真实到达时刻，凭空制造抖动。
-            #    改为：阻塞等第一个字节 → 立刻打戳 → 再把缓冲里剩下的读空。
-            head = ser.read(1)
-            if not head:
-                continue
-            t_arrive = time.perf_counter()
-            rest = ser.read(ser.in_waiting) if ser.in_waiting else b""
-            frames = st.feed(head + rest, t_host=t_arrive)
+            frames = read_batch(ser, st)
             if not frames:
                 continue
             batch_sizes.append(sum(f.raw_primary for f in frames))
             batch_times.append(frames[0].t_host)
+            if timing_channel is None:
+                timing_channel = frames[0].channel
             for f in frames:
-                if f.channel == 1 and f.cycle_id >= 0:
+                if f.channel == timing_channel and f.raw_primary and f.is_dark:
                     cycle_first_t.setdefault(f.cycle_id, f.t_host)
     except KeyboardInterrupt:
         print("\n（手动中断）")
@@ -91,17 +86,26 @@ def run(port: str, baud: int, seconds: float) -> int:
         print(f"  {'[通过]' if good else '[未通过]'} {name}"
               + (f" —— {detail}" if detail else ""))
 
-    print(f"\n收到 {st.n_frames} 帧 / {st.n_cycles} 周期，耗时 {elapsed:.1f} s\n")
+    print(f"\n收到 {st.n_frames} 帧 / 各组累计 {st.n_cycles} 次周期起点，耗时 {elapsed:.1f} s\n")
 
     # --- 1 链路质量（protocol 本来就在数，这里只是读出来）-------------------
     chk("链路无丢弃字节", st.n_dropped == 0, f"丢弃 {st.n_dropped} B")
     chk("链路无校验错", st.n_bad_checksum == 0, f"校验错 {st.n_bad_checksum} 帧")
 
-    # --- 2 扫描速率：这是此前完全不知道的量 ---------------------------------
-    cps = st.n_cycles / elapsed if elapsed > 0 else 0.0
+    # 同组灭灯起点之间才是一整轮，避免起止半轮的暗帧占比改变估算。
+    ids = sorted(cycle_first_t)
+    gaps = [cycle_first_t[b] - cycle_first_t[a]
+            for a, b in zip(ids, ids[1:]) if b == a + 1 and cycle_first_t[b] > cycle_first_t[a]]
+    scan_frames = st.frames_per_cycle
     fps = st.n_frames / elapsed if elapsed > 0 else 0.0
-    print(f"\n  实测扫描速率　{cps:.2f} 周期/秒　（{fps:.0f} 帧/秒）")
-    ceiling = baud / 10 / 26 / FRAMES_PER_CYCLE
+    if not gaps:
+        print(f"\n  平均 {fps:.1f} 帧/秒，未收到同组两次灭灯起点，无法测量周期，请延长采集时间")
+        return 1
+    med = statistics.median(gaps)
+    cps = 1 / med
+    print(f"\n  第 {timing_channel} 组实测 {med:.3f} 秒/轮，{cps:.3f} 周期/秒"
+          f"（串口平均 {fps:.1f} 帧/秒，{st.n_active} 组，{scan_frames} 帧/轮）")
+    ceiling = baud / 10 / FRAME_LEN / scan_frames
     print(f"  波特率上限　　{ceiling:.2f} 周期/秒　"
           f"（占用 {100 * cps / ceiling:.0f}%）")
     chk("扫描速率不超波特率上限", cps <= ceiling * 1.05,
@@ -136,16 +140,12 @@ def run(port: str, baud: int, seconds: float) -> int:
         f"需 ≥ {2.0 / 0.8 * 2:.2f} 周期/秒，当前 {cps:.2f}")
 
     # --- 4 t_host 的实际分辨率 ---------------------------------------------
-    ids = sorted(cycle_first_t)
-    gaps = [cycle_first_t[b] - cycle_first_t[a]
-            for a, b in zip(ids, ids[1:]) if b == a + 1]
     # ⚠️ 2026-10-22：首版用 5~95 百分位算抖动，在本设备上**不可用** ——
     #    0.66 周期/秒时 30 秒只有约 19 个间隔，`quantiles(n=20)` 基本等于
     #    取极值，一个离群点就能让读数从 7% 跳到 29%（实测两次如此）。
     #    改用中位绝对偏差（MAD）衡量常态离散，离群单独计数。
     MIN_GAPS = 30
     if len(gaps) >= 8:
-        med = statistics.median(gaps)
         mad = statistics.median([abs(g - med) for g in gaps])
         outl = [g for g in gaps if abs(g - med) > 0.20 * med]
         print(f"\n  周期间隔　中位 {med * 1e3:.2f} ms　"
@@ -174,7 +174,7 @@ def run(port: str, baud: int, seconds: float) -> int:
         med_b = statistics.median(batch_sizes)
         print(f"\n  每批 feed 解出帧数　中位 {med_b:.0f}　"
               f"（最常见 {c.most_common(3)}）")
-        per_cycle = med_b / FRAMES_PER_CYCLE
+        per_cycle = med_b / scan_frames
         print(f"  即每批约 {per_cycle:.2f} 个周期　"
               f"→ 同批帧共用一个 t_host，批内时间误差约 "
               f"{per_cycle / cps * 1e3 if cps else 0:.1f} ms")
