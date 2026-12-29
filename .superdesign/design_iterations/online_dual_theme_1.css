@@ -1,0 +1,163 @@
+/* 在线 SRS · 双通道浅色主题 */
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap");
+
+:root {
+  color-scheme: light;
+  --background: #f3f5f4;
+  --foreground: #18231f;
+  --card: #ffffff;
+  --card-foreground: #18231f;
+  --primary: #233b32;
+  --primary-foreground: #ffffff;
+  --muted: #eef2f0;
+  --muted-foreground: #53645c;
+  --border: #d9e1dd;
+  --input: #83928b;
+  --ring: #276847;
+  --ch1: #1a7f5a;
+  --ch1-soft: #edf8f2;
+  --ch2: #8e44ad;
+  --ch2-soft: #f8f1fb;
+  --warning: #875005;
+  --warning-soft: #fff4d9;
+  --destructive: #b42327;
+  --destructive-soft: #fff0ef;
+  --chart-grid: #e3e9e6;
+  --chart-axis: #53645c;
+  --chart-hbo: #ba4031;
+  --chart-hbr: #226673;
+  --chart-thb: #53645c;
+  --chart-event: #a45b0b;
+  --font-sans: "Inter", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-mono: "JetBrains Mono", "Consolas", monospace;
+  --spacing: 4px;
+  --gap: clamp(8px, 1vw, 16px);
+  --radius: 10px;
+  --radius-sm: 6px;
+  --shadow: 0 1px 2px rgb(24 35 31 / 5%);
+  --toi-size: clamp(48px, 5.25vw, 76px);
+  --metric-size: clamp(16px, 1.45vw, 22px);
+  --trace-width: 2px;
+}
+
+body.srs-monitor {
+  margin: 0 !important;
+  background: var(--background) !important;
+  color: var(--foreground) !important;
+  font: 400 14px/1.45 var(--font-sans) !important;
+}
+
+.srs-monitor :is(button, input, select) {
+  font: inherit !important;
+  border-radius: var(--radius-sm) !important;
+  min-height: 32px;
+}
+
+.srs-monitor :is(input:not([type="checkbox"]), select) {
+  border: 1px solid var(--input) !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+}
+
+.srs-monitor :focus-visible {
+  outline: 2px solid var(--ring) !important;
+  outline-offset: 3px;
+}
+
+.srs-monitor .panel {
+  min-width: 0;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--gap);
+  box-shadow: var(--shadow);
+}
+
+.srs-monitor [data-channel="1"] {
+  --channel: var(--ch1);
+  --channel-soft: var(--ch1-soft);
+}
+
+.srs-monitor [data-channel="2"] {
+  --channel: var(--ch2);
+  --channel-soft: var(--ch2-soft);
+}
+
+.srs-monitor [data-channel] {
+  accent-color: var(--channel);
+}
+
+.srs-monitor .channel-label {
+  background: var(--channel-soft);
+  color: var(--channel);
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+}
+
+.srs-monitor :is(.toi, .metric, .counter, input[type="number"]) {
+  font-family: var(--font-mono) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.srs-monitor .toi {
+  font-size: var(--toi-size);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.045em;
+  color: var(--channel, var(--foreground));
+}
+
+.srs-monitor .metric {
+  font-size: var(--metric-size);
+  font-weight: 600;
+}
+
+.srs-monitor :is(.caption, .counter) {
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.srs-monitor [role="progressbar"] {
+  height: 6px;
+  background: var(--muted);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.srs-monitor [role="progressbar"] > .fill {
+  height: 100%;
+  background: var(--channel, var(--primary));
+}
+
+.srs-monitor .status {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  background: var(--muted);
+}
+
+/* 状态文字与通道标识分开，告警需同时显示原因。 */
+.srs-monitor [data-state="clipped"] .status {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.srs-monitor [data-state="invalid"] .status {
+  color: var(--destructive);
+  background: var(--destructive-soft);
+}
+
+.srs-monitor :is([data-state="waiting"], [data-state="offline"], [data-state="invalid"]) .toi {
+  color: var(--muted-foreground);
+}
+
+@media (max-width: 760px), (max-height: 800px) {
+  :root {
+    --gap: 8px;
+    --toi-size: clamp(38px, 5vw, 56px);
+    --metric-size: 16px;
+  }
+}

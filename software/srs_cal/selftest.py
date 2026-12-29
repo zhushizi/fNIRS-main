@@ -1718,8 +1718,9 @@ def t19_online_ui() -> None:
         win.btn_mark.click()
         ev = sorted(tmp.glob("*.events.csv"))
         body = ev[0].read_text(encoding="utf-8-sig") if ev else ""
-        _check("19 事件标记：五格都画竖线 + 写入 <归档名>.events.csv",
-               len(win.events) == 1 and len(win._event_lines[0]) == 5
+        _check("19 事件标记覆盖双通道主页和调试曲线，写入 <归档名>.events.csv",
+               len(win.events) == 1 and len(win._event_lines[0]) == 5 + len(win.trend_plots)
+               and set(win.trend_plots) <= {plot for plot, _ in win._event_lines[0]}
                and len(ev) == 1 and "袖带充气" in body
                and body.startswith("wall_time,t_host,t_rel_s,label"),
                ev[0].name if ev else "未写出")
@@ -2417,6 +2418,23 @@ def t21_multichannel_pipelines() -> None:
            and (both2.cmb_chan.setCurrentIndex(
                both2.cmb_chan.findData(2)) or True)
            and both2.c_toi is both2.c_toi_ch[2])
+
+    both2._on_frames(interleave(N_CYC, 25))
+    both2._refresh()
+    _check("21 主页按通道显示不同 TOI 和各自的相对量、AUC",
+           both2.cards[1].toi.text() != both2.cards[2].toi.text()
+           and all(card.toi.text() == f"{both2.pipes[ch].last_res.toi:.1f}"
+                   and card.metrics["hbo"].text() == f"{both2.pipes[ch].last_res.c_hbo * 1e6:.1f}"
+                   and card.metrics["thi"].text() != "—"
+                   and all(len(line.getData()[0]) > 0 for line in both2.trends[ch].values())
+                   for ch, card in both2.cards.items()))
+    both2._reset(channels=[2])
+    both2._refresh()
+    _check("21 重置 CH2 不清空 CH1 读数、时间轴和派生量",
+           both2.cards[2].progress.value() == 0 and both2.cards[2].toi.text() == "—"
+           and both2.cards[1].toi.text() != "—" and not both2.txt_toi.isVisible()
+           and len(both2.trends[1]["d_toi"].getData()[0]) > 0
+           and both2.trends[2]["d_toi"].getData()[0] is None)
 
     for w in (solo, both, both2, odd, sw, sw2, w2, w3):
         w.worker = None
@@ -4196,6 +4214,10 @@ def t35_online_slots():
                    and all(win.pipes[c].last_n == 2 and not win.pipes[c]._burst.n_incomplete
                            and np.array_equal(win.pipes[c].last_I, [[70000*c, 10000*c]] * 3)
                            for c in (1, 2)))
+            win._refresh()
+            _check("35 两张卡片统计各自窗口和有效周期，指令仍只发给选中通道",
+                   all(card.progress.value() == 2 and "2/2" in card.effective.text()
+                       for card in win.cards.values()) and send.call_count == 1)
             win._stop_record()
             path = next(Path(td).glob("*.srsraw"))
             header = archive.read_header(path)
@@ -4287,6 +4309,22 @@ def t35_online_slots():
                    and [c for c, cb in win.chk_ch.items() if cb.isChecked()] == [2]
                    and sb.value() == 50 and all(not p.last_n and not p.n_frames
                        and p._burst.slot_frames == 50 for p in win.pipes.values()))
+            send.reset_mock()
+            left, right = win.cards[1], win.cards[2]
+            left.gear.setValue(96)
+            left.frames.setValue(80)
+            right.gear.setValue(85)
+            QtTest.QTest.keyClick(left.frames, QtCore.Qt.Key_Return)
+            _check("35 主页左卡提交到 CH1，右卡的调光计时独立",
+                   send.call_count == 1 and send.call_args.args[0] == build_cmd(True, 96, 1, 80)
+                   and not left.timer.isActive() and right.timer.isActive()
+                   and win.channel() == 2 and win.spn_slot_frames.value() == 50)
+            right.toggle.click()
+            QtTest.QTest.qWait(online.BRIGHTNESS_SETTLE_MS + 100)
+            _check("35 主页停止 CH2 后延迟调光不会重新启动，CH1 参数保留",
+                   not right.timer.isActive() and send.call_count == 2
+                   and send.call_args.args[0] == build_cmd(False, 0, 2, 50)
+                   and left.frames.value() == 80 and left.gear.value() == 96)
         finally:
             win.close()
 
@@ -4355,6 +4393,9 @@ def t36_online_mean_clipping():
                p.last_n == 2 and p.untrusted_toi and np.isfinite(p.last_res.toi)
                and strict.pipe.last_n == 1 and strict.pipe.last_clipped_cycles == 1
                and not strict.pipe.untrusted_toi)
+        _check("36 主页原始削顶告警独立显示，静默通道无历史残值",
+               "0.14%" in win.cards[1].status.toolTip()
+               and win.cards[2].toi.text() == "—" and win.cards[2].progress.value() == 0)
         _check("36 显示原始削顶率和红点，试算更新基线、THI 和吸收系数",
                p.last_raw_clipped == 1 and p.last_raw_samples == 720
                and "不可信" in win.lbl_sub.text() and "0.14%" in win.lbl_sub.text()
@@ -4408,6 +4449,10 @@ def t36_online_mean_clipping():
         _check("36 复位仍使用含削顶数据的参考基线时保留 AUC 警告",
                p.auc_has_clipping and p.bl.auc.seconds == 0)
         replay(0, range(10, 20), minimum)
+        _check("36 卡片区分已攒满和无共同有效周期",
+               win.cards[1].progress.value() == 2 and "0/2" in win.cards[1].effective.text()
+               and "无共同有效周期" in win.cards[1].status.toolTip()
+               and win.cards[1].toi.text() == "—")
         _check("36 共用灭灯整组触底时两轮都剔除，无试算值",
                p.last_raw_clipped == 10 and p.last_clipped_cycles == 2 and p.last_n == 0
                and np.isnan(p.last_res.toi) and win.lbl_toi.text() == "—"

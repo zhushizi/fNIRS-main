@@ -2,7 +2,7 @@
 """在线解码器 —— 连上设备，实时出 SRS 的 TOI 与派生相对量。
 
     python -m srs_cal.online --cal 标定_v1.json      # 用标定文件
-    python -m srs_cal.online                          # 默认加载三波长试标定
+    python -m srs_cal.online                          # 默认按 CH1 / CH2 加载三波长试标定
     python -m srs_cal.online --strict-clipping        # 按原始帧削顶剔除整轮
     python -m srs_cal.online --slot-frames 100        # 使用每档 100 帧的标定时
     python -m srs_cal.online --cal none               # 无标定，只看相对变化
@@ -14,11 +14,10 @@
     calibrate_srs.py   离线体模标定，按通道产出 JSON（兼容 run_srs_v1）
     online.py       这个           ——  在线，实时反演 TOI 与派生相对量
 
-界面（2026-10-26 改版，见 docs/online优化计划.md）
-------------------------------------------------
-    主页    TOI（+ 基线虚线、AUC 警戒线）/ ΔHbO·ΔHbR·ΔtHb / ΔTHI·ΔTOI / AUC
-    调试    各波长 μa（反演中间量）
-    时间窗可选 1 分钟 / 10 分钟 / 1 小时 / 全程；可打事件标记。
+界面
+    主页    CH1 / CH2 独立读数和控制，共用 TOI 时间轴，分栏显示派生量。
+    调试    按通道查看光强、吸收系数、基线及详细质量信息。
+    时间窗可选 1 分钟 / 10 分钟 / 1 小时 / 全程，可打事件标记。
 
 TOI 在首个滑窗收齐后每完成一轮更新一次，不依赖基线。
 默认按每组均值判削顶。红点表示保留的周期有原始削顶，基线、相对量和 AUC 也参与试算。
@@ -26,12 +25,8 @@ TOI 在首个滑窗收齐后每完成一轮更新一次，不依赖基线。
 也可「抓取当前」或手填 TOI。基线与 AUC 的全部判断在
 `fnirs_pipeline.srs.BaselineManager`，这里只调方法、读状态。
 
-MBLL 已不在这里跑（2026-10-26）：带通 0.01~0.05 Hz 看不见持续数分钟的变化
-（合成 4 分钟 −10 µM 的阻断，平台期解出 +0.09），且要等 300 s 才出数。
-模块与命令行 `python -m mbll_decoder.run <归档>` 保留，归档里的原始帧随时可离线重算。
-
 ⚠️ 当前标定的状态
-    默认使用 A2、A3、A4、B2、B3 五块体模拟合的 770/810/850 nm 试标定。
+    默认使用 2026-12-23 两套 770/810/850 nm 试标定，可用 --cal 显式覆盖。
 
     **k/b 未标定。** 体模矩阵只能修两个探测器之间的增益失配（G），
     修不了 TOI 的绝对标度 —— 体模不含血红蛋白，测不出 SO₂ 的真值。
@@ -54,8 +49,9 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 _HERE = Path(__file__).resolve().parent
 CAL_DIR = _HERE / "标定参数"
-# 新生成的参数必须显式指定，不自动替换默认文件。
-DEFAULT_CAL = "标定_20261211_五块三波长_排除C2试标定.json"
+# 固定使用核对过通道号的文件，避免新试验文件自动替换已有配置。
+DEFAULT_CAL = "标定_20261223_CH1_三波长试标定.json"
+DEFAULT_CALS = {1: DEFAULT_CAL, 2: "标定_20261223_CH2_三波长试标定.json"}
 sys.path.insert(0, str(_HERE.parent))
 
 from srs_cal import calibration_const as CAL             # noqa: E402
@@ -209,11 +205,13 @@ class Calibration:
         if not isinstance(doc, dict):
             raise ValueError(f"标定文件 {path.name} 格式错误")
         wavelengths_nm = hw.srs_wavelengths(doc.get("wavelengths_nm", []))
-        if path.name == DEFAULT_CAL and not np.array_equal(wavelengths_nm, DEFAULT_WAVELENGTHS_NM):
+        if path.name in DEFAULT_CALS.values() and not np.array_equal(wavelengths_nm, DEFAULT_WAVELENGTHS_NM):
             raise ValueError(f"默认标定文件 {path.name} 波长与桌面默认配置不匹配")
         if not np.array_equal(doc.get("rho_cm", RHO), RHO):
             raise ValueError(f"标定文件 {path.name} 源探距离不匹配")
         cal = Calibration(doc, wavelengths_nm=wavelengths_nm)
+        if path.name in DEFAULT_CALS.values() and DEFAULT_CALS.get(doc.get("channel")) != path.name:
+            raise ValueError(f"{path.name} 内的标定通道号不符")
         if not np.isfinite([cal.k, cal.b]).all():
             raise ValueError(f"标定文件 {path.name} 的 k/b 非有限值")
         if not cal.calibrated:
@@ -221,6 +219,242 @@ class Calibration:
                 f"标定文件 {path.name}：{cal.wl_error or '缺少 gain_correction'}。"
                 "拒绝加载。")
         return cal
+
+
+class ChannelCard(QtWidgets.QFrame):
+    """固定通道的采集控件和读数。主窗口负责下发指令，卡片只读流水线。"""
+
+    def __init__(self, ch: int, parent):
+        super().__init__(parent)
+        self.ch = ch
+        self.color = CHAN_COLOR[ch]
+        self.setObjectName("channelCard")
+        self.setStyleSheet(f"""
+            QFrame#channelCard {{ background: white; border: 1px solid #d9e1dd;
+                border-top: 3px solid {self.color}; border-radius: 8px; }}
+            QLabel {{ background: transparent; border: none; }}
+            QLabel#unit {{ color: #53645c; font-size: 12px; }}
+            QLabel#number {{ font: bold 17px 'Consolas'; color: #18231f; }}
+            QProgressBar {{ border: none; background: #e9eeeb; border-radius: 3px; }}
+            QProgressBar::chunk {{ background: {self.color}; border-radius: 3px; }}
+        """)
+        box = QtWidgets.QVBoxLayout(self)
+        box.setContentsMargins(14, 9, 14, 10)
+        box.setSpacing(6)
+        top = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel(f"CH{ch}")
+        title.setStyleSheet(f"font: bold 19px 'Consolas'; color: {self.color}")
+        top.addWidget(title)
+        self.live = QtWidgets.QLabel("未连接")
+        top.addWidget(self.live)
+        top.addStretch()
+        self.gear = QtWidgets.QSpinBox()
+        self.frames = QtWidgets.QSpinBox()
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(BRIGHTNESS_SETTLE_MS)
+        self.timer.timeout.connect(self._send)
+        for title, spin, source in (("光强", self.gear, parent.spn_bright),
+                                    ("每档", self.frames, parent.spn_slot_frames)):
+            spin.setRange(source.minimum(), source.maximum())
+            spin.setValue(source.value())
+            spin.setToolTip(source.toolTip() + f"\n仅对 CH{ch} 生效，提交参数会启动该通道。")
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(lambda _: self.timer.start())
+            spin.lineEdit().returnPressed.connect(self._send)
+            top.addWidget(QtWidgets.QLabel(title))
+            top.addWidget(spin)
+        self.frames.setSuffix(" 帧")
+        self.toggle = QtWidgets.QPushButton("启动")
+        self.toggle.setToolTip(f"仅启停 CH{ch}，实际状态以串口回传为准")
+        self.toggle.clicked.connect(self._toggle)
+        top.addWidget(self.toggle)
+        box.addLayout(top)
+
+        values = QtWidgets.QHBoxLayout()
+        self.toi = QtWidgets.QLabel("—")
+        self.toi.setAlignment(QtCore.Qt.AlignCenter)
+        self.toi.setMinimumWidth(146)
+        left = QtWidgets.QVBoxLayout()
+        left.setSpacing(0)
+        caption = QtWidgets.QLabel("TOI  (%)")
+        caption.setAlignment(QtCore.Qt.AlignCenter)
+        caption.setObjectName("unit")
+        left.addWidget(caption)
+        left.addWidget(self.toi)
+        values.addLayout(left)
+        self.metrics = {}
+        grid = QtWidgets.QGridLayout()
+        grid.setVerticalSpacing(0)
+        grid.setHorizontalSpacing(6)
+        for i, (key, name) in enumerate((
+                ("hbo", "HbO (µM)"), ("hbr", "HbR (µM)"), ("thi_abs", "THI 指数 (µM)"),
+                ("d_toi", "ΔTOI (百分点)"), ("thi", "THI 比值"), ("auc", "AUC (%·min)"))):
+            cap = QtWidgets.QLabel(name)
+            cap.setObjectName("unit")
+            num = self.metrics[key] = QtWidgets.QLabel("—")
+            num.setObjectName("number")
+            for offset, label in enumerate((cap, num)):
+                grid.addWidget(label, 2 * (i // 3) + offset, i % 3, QtCore.Qt.AlignCenter)
+        values.addLayout(grid, 1)
+        box.addLayout(values)
+
+        row = QtWidgets.QHBoxLayout()
+        self.count = QtWidgets.QLabel()
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setFixedHeight(6)
+        self.progress.setTextVisible(False)
+        self.effective = QtWidgets.QLabel()
+        row.addWidget(self.count)
+        row.addWidget(self.progress, 1)
+        row.addWidget(self.effective)
+        box.addLayout(row)
+        self.status = QtWidgets.QLabel()
+        self.status.setTextFormat(QtCore.Qt.PlainText)
+        self.status.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.status.setMinimumHeight(24)
+        box.addWidget(self.status)
+        self.cal_label = QtWidgets.QLabel()
+        self.cal_label.setObjectName("unit")
+        self.cal_label.setWordWrap(True)
+        box.addWidget(self.cal_label)
+        self._state = None
+        self.last_seen = None
+        self.monitor = parent
+
+    def sync(self):
+        """取消本通道尚未下发的编辑，回填实际下发的参数。"""
+        self.timer.stop()
+        w = self.monitor
+        with QtCore.QSignalBlocker(self.gear), QtCore.QSignalBlocker(self.frames):
+            self.gear.setValue(w._gear_by_ch[self.ch])
+            self.frames.setValue(w._slot_by_ch[self.ch])
+        enabled = w.worker is not None and not w._opening and not w.simulate
+        for control in (self.gear, self.frames, self.toggle):
+            control.setEnabled(enabled)
+        self._set_running(enabled and w.chk_ch[self.ch].isChecked())
+        cal = w._cal_for(self.ch)
+        if not cal.calibrated:
+            desc = "未加载增益标定"
+        else:
+            source = "共用旧标定" if self.ch != cal.channel else f"CH{self.ch} 标定"
+            desc = source + "  " + cal.doc.get("created", "")[:10]
+            if not w.simulate and cal.doc.get("burst_method") != burst_method(self.frames.value()):
+                desc += " · 采样方法待核对"
+        if not cal.kb_set:
+            desc += " · k/b 未标定，仅看趋势"
+        self.cal_label.setText(desc)
+        self.cal_label.setToolTip(cal.banner()[0] + "\n" + "\n".join(cal.doc.get("caveats", [])))
+
+    def _set_running(self, running):
+        self._running = running
+        self.toggle.setText("停止" if running else "启动")
+
+    def _toggle(self):
+        self.timer.stop()
+        if self._running:
+            self.monitor._on_chan_toggle(self.ch, False)
+        else:
+            self._send()
+
+    def _send(self):
+        self.timer.stop()
+        if self.gear.isEnabled():
+            self.monitor._send_cmd(build_brightness(self.gear.value(), self.ch, self.frames.value()))
+
+    def refresh(self, pipe, need, now):
+        w = self.monitor
+        have = len(next(iter(pipe.win.values()))) if pipe is not None else 0
+        stale = self.last_seen is not None and now - self.last_seen > 2.0
+        live = self.last_seen is not None and not stale
+        requested = w.chk_ch[self.ch].isChecked()
+        if self.toggle.isEnabled():
+            self._set_running(live or requested)
+        if w.worker is None and not live:
+            status = "未连接"
+        elif live:
+            status = "回传中"
+        elif not requested:
+            status = "未启用"
+        else:
+            status = "回传中断" if stale else "等待回传"
+        self.live.setText(status)
+        ready = pipe is not None and have >= need and pipe.last_window == need
+        res = pipe.last_res if ready and live else None
+        valid = res is not None and np.isfinite(res.toi)
+        self.toi.setText(f"{res.toi:.1f}" if valid else "—")
+        values = {}
+        if valid:
+            values.update(hbo=f"{res.c_hbo * 1e6:.1f}", hbr=f"{res.c_hbr * 1e6:.1f}",
+                          thi_abs=f"{res.thb_uM:.1f}")
+            d = pipe.last_derived
+            if d is not None and pipe.bl.baseline is not None:
+                values.update(d_toi=f"{d.d_toi:+.1f}", thi=f"{d.thi:.2f}")
+            if pipe.bl.auc.ref_toi is not None:
+                values["auc"] = f"{pipe.bl.auc.value_min:.2f}"
+        for key, label in self.metrics.items():
+            label.setText(values.get(key, "—"))
+        self.progress.setRange(0, need)
+        self.progress.setValue(have)
+        self.count.setText(f"平均窗 {have}/{need}")
+        self.effective.setText(f"共同有效 {pipe.last_n}/{need}" if res is not None else "共同有效 —")
+
+        warnings = []
+        state = "idle"
+        if not live:
+            warnings.append({"未连接": "连接串口后可采集", "未启用": "本通道未采集",
+                             "回传中断": "未收到新数据，已隐藏旧读数"}.get(status, "等待设备回传"))
+            if stale and requested:
+                state = "warning"
+        elif res is None:
+            cps = w._cycles_per_s(self.ch)
+            eta = f" · 约剩 {(need - have) / cps:.0f} 秒" if cps and have < need else ""
+            warnings.append(("等待首个完整周期" if not have else "正在积累平均窗") + eta)
+            stream = getattr(w.worker, "stream", None)
+            if getattr(stream, "wire_format", None) == WIRE_GROUPED:
+                mismatch = stream.slot_warning(self.ch)
+                if mismatch:
+                    warnings = [mismatch]
+                    state = "error"
+        else:
+            state = "ok"
+            if not valid:
+                warnings.append("TOI 无效" if pipe.last_n else "TOI 无效 · 无共同有效周期")
+                state = "error"
+            if pipe.last_raw_clipped:
+                warnings.append(f"ADC 削顶 {pipe.last_raw_clipped / pipe.last_raw_samples:.2%}")
+            if pipe.untrusted_toi and valid:
+                warnings.append("读数不可信")
+            if pipe.baseline_has_clipping or pipe.auc_has_clipping:
+                warnings.append("基线或 AUC 含削顶数据")
+            if pipe._derived_err:
+                warnings.append("派生量异常")
+            if not warnings:
+                note = summarize(pipe.last_qflags)
+                if note:
+                    warnings.append(note[2:])
+            if warnings and state == "ok":
+                state = "error" if any(q.severity == SEV_FAIL for q in pipe.last_qflags) else "warning"
+            if valid and pipe.bl.baseline is None:
+                st = pipe.bl.state
+                warnings.append(f"基线 {st.n_have}/{st.n_need}")
+            if valid and not warnings:
+                warnings.append(f"基线 TOI {pipe.bl.baseline.toi:.1f}%")
+        if live and pipe is not None and pipe._starved:
+            warnings.insert(0, "上一轮缺档")
+            state = "error"
+        message = " · ".join(warnings)
+        details = summarize(pipe.last_qflags) if pipe is not None and res is not None else ""
+        self.status.setToolTip(message + ("\n" + details if details else ""))
+        if state != self._state:
+            fg, bg = {"idle": ("#53645c", "#eef2f0"), "ok": ("#176244", "#edf8f2"),
+                      "warning": ("#875005", "#fff4d9"), "error": ("#b42327", "#fff0ef")}[state]
+            self.status.setStyleSheet(f"color:{fg};background:{bg};border-radius:4px;padding:2px 7px")
+            color = fg if state == "error" else self.color
+            self.toi.setStyleSheet(f"font: bold 48px 'Consolas'; color: {color}")
+            self._state = state
+        self.status.setText(self.status.fontMetrics().elidedText(
+            message, QtCore.Qt.ElideRight, max(16, self.status.width() - 16)))
 
 
 class OnlineWindow(QtWidgets.QWidget):
@@ -344,10 +578,103 @@ class OnlineWindow(QtWidgets.QWidget):
         return self.tb.now()
 
     # -- UI ----------------------------------------------------------------
+    def _build_home(self, home):
+        pair = QtWidgets.QHBoxLayout()
+        self.cards = {ch: ChannelCard(ch, self) for ch in (1, 2)}
+        for card in self.cards.values():
+            pair.addWidget(card, 1)
+            card.sync()
+        home.addLayout(pair)
+        charts = pg.GraphicsLayoutWidget()
+        charts.setMinimumHeight(420)
+        charts.ci.layout.setContentsMargins(4, 4, 4, 4)
+        charts.ci.layout.setVerticalSpacing(4)
+        charts.ci.layout.setHorizontalSpacing(12)
+        home.addWidget(charts, 1)
+        return charts
+
+    def _build_trends(self, charts):
+        """左右小图宽度只有 TOI 的一半，按时间范围同步，避免按屏幕坐标错位。"""
+        self.trends = {}
+        self.trend_plots = []
+        self._trend_cache = {}
+        for col, ch in enumerate(self.cards):
+            curves = self.trends[ch] = {}
+            for row, (label, series) in enumerate((
+                    ("µM", (("d_hbo", "ΔHbO", "#ba4031"), ("d_hbr", "ΔHbR", "#226673"),
+                            ("d_thb", "ΔtHb", "#53645c"))),
+                    ("%", (("d_thi", "ΔTHI (%)", "#8e44ad"), ("d_toi", "ΔTOI (百分点)", "#1a7f5a"))),
+                    ("%·min", (("auc", "AUC", "#b42327"),))), start=1):
+                plot = charts.addPlot(row=row, col=col)
+                self.trend_plots.append(plot)
+                plot.showGrid(x=True, y=True, alpha=0.12)
+                plot.setAutoVisible(y=True)
+                plot.setMouseEnabled(x=False)
+                plot.setLabel("left", f"CH{ch}  {label}", color=CHAN_COLOR[ch])
+                plot.getAxis("left").setWidth(66)
+                legend = "　　 ".join(f'<span style="color:{color}">━ {name}</span>'
+                                     for _, name, color in series)
+                plot.setTitle(legend, size="9pt")
+                if row < 3:
+                    plot.hideAxis("bottom")
+                else:
+                    plot.setLabel("bottom", "时间 (s)")
+                for key, name, color in series:
+                    line = plot.plot(name=name, pen=pg.mkPen(color, width=1.6))
+                    line.setClipToView(True)
+                    curves[key] = line
+            charts.ci.layout.setColumnStretchFactor(col, 1)
+        for row, weight in enumerate((5, 3, 3, 3)):
+            charts.ci.layout.setRowStretchFactor(row, weight)
+        self.p_toi.sigXRangeChanged.connect(self._sync_trend_range)
+
+    def _sync_trend_range(self, _, bounds):
+        for plot in self.trend_plots:
+            plot.setXRange(*bounds, padding=0)
+
+    def _refresh_home(self):
+        now = time.monotonic()
+        for ch, card in self.cards.items():
+            p = self.pipes.get(ch)
+            card.refresh(p, self.spn_avg.value(), now)
+            if p is None:
+                continue
+            # 同一测量点会经过多次界面刷新，曲线只在历史真正变化时重画。
+            stamp = (p.last_res, len(p.td_hist), len(p.ta_hist),
+                     p.td_hist[-1] if p.td_hist else None,
+                     p.ta_hist[-1] if p.ta_hist else None)
+            old = self._trend_cache.get(ch)
+            if old is not None and stamp[0] is old[0] and stamp[1:] == old[1:]:
+                continue
+            self._trend_cache[ch] = stamp
+            curves = self.trends[ch]
+            self._draw_derived(p, curves, curves["auc"])
+
+    @staticmethod
+    def _draw_derived(pipe, curves, auc_curve):
+        ts = np.asarray(pipe.td_hist, dtype=float)
+        for k, values in pipe.d_hist.items():
+            y = np.asarray(values, dtype=float)
+            curves[k].setData(ts, y * 100.0 if k == "d_thi" else y, connect="finite")
+        auc_curve.setData(np.asarray(pipe.ta_hist, dtype=float),
+                          np.asarray(pipe.auc_hist, dtype=float), connect="finite")
+
     def _build(self) -> None:
-        self.setWindowTitle("在线解码器 —— SRS TOI 与派生相对量"
+        self.setWindowTitle("在线 SRS · 双通道监测"
                             + ("（模拟器）" if self.simulate else ""))
-        self.resize(1340, 980)
+        self.resize(1340, 940)
+        self.setObjectName("onlineWindow")
+        self.setStyleSheet("""
+            QWidget#onlineWindow { background:#f3f5f4; color:#18231f; }
+            QTabWidget::pane { border:1px solid #d9e1dd; background:#f3f5f4; }
+            QTabBar::tab { padding:6px 20px; color:#53645c; }
+            QTabBar::tab:selected { background:white; color:#18231f; font-weight:bold; }
+            QPushButton { padding:4px 9px; border-radius:4px; background:white; border:1px solid #c8d2cd; }
+            QPushButton:enabled:hover { border-color:#1a7f5a; }
+            QPushButton:pressed { background:#e4eee9; }
+            QPushButton:disabled { color:#85928b; }
+            QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit { min-height:24px; }
+        """)
         pg.setConfigOption("background", "w")
         pg.setConfigOption("foreground", "k")
         root = QtWidgets.QVBoxLayout(self)
@@ -359,6 +686,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.cmb_baud.setEditable(True)
         self.btn_refresh = QtWidgets.QPushButton("刷新")
         self.btn_conn = QtWidgets.QPushButton("连接")
+        self.btn_conn.setStyleSheet("background:#233b32;color:white;font-weight:bold;padding:5px 16px")
         self.spn_avg = QtWidgets.QSpinBox()
         self.spn_avg.setRange(1, 300); self.spn_avg.setValue(DEFAULT_AVG)
         self.spn_avg.setSuffix(" 周期/点")
@@ -398,7 +726,8 @@ class OnlineWindow(QtWidgets.QWidget):
             self.cmb_chan.addItem(f"通道 {c}", c)
         self.cmb_chan.setCurrentIndex(self.cmb_chan.findData(self._view_ch))
         self.cmb_chan.setToolTip("\n".join((
-            "切换查看通道不会下发指令。启停请用各通道复选框。",
+            "选择 TOI 基线、警戒线及调试页的参考通道，不改变主页两张卡片。",
+            "切换时不发指令。连接成功时仅向所选通道发送启动指令。",
             f"各组档内采样率为 {SAMPLE_RATE_HZ:g} Hz。灭灯时各组独立回传、分别扣暗。",
             "光强和每档帧数按通道独立设置。",
             "标定只适用于对应探头。单独使用未标注通道的旧文件时沿用共用模式。")))
@@ -467,19 +796,42 @@ class OnlineWindow(QtWidgets.QWidget):
         self.lbl_link.setStyleSheet("color:#888")
         bar.addWidget(self.lbl_link)
         root.addLayout(bar)
+        self.tabs = QtWidgets.QTabWidget()
+        main, detail = QtWidgets.QWidget(), QtWidgets.QWidget()
+        home, debug = QtWidgets.QVBoxLayout(main), QtWidgets.QVBoxLayout(detail)
+        home.setContentsMargins(10, 8, 10, 6)
+        for page, name in ((main, "主页"), (detail, "调试")):
+            scroll = QtWidgets.QScrollArea()
+            scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(page)
+            self.tabs.addTab(scroll, name)
+        controls = self._build_bar2()
+        controls.insertWidget(0, self.spn_avg)
+        controls.insertWidget(0, QtWidgets.QLabel("平均"))
+        controls.addWidget(QtWidgets.QLabel("参考 / 调试"))
+        controls.addWidget(self.cmb_chan)
+        controls.addWidget(self.lbl_avg)
+        controls.addWidget(self.btn_reset)
+        root.addLayout(controls)
+        root.addWidget(self.tabs, 1)
+
         settings = QtWidgets.QHBoxLayout()
         self.lbl_avg.setWordWrap(True)
-        for w in (QtWidgets.QLabel("查看"), self.cmb_chan,
-                  QtWidgets.QLabel("  开通道"), *self.chk_ch.values(), self.lbl_chan_live,
-                  QtWidgets.QLabel("  光强"), self.spn_bright,
-                  QtWidgets.QLabel("  每档"), self.spn_slot_frames, self.lbl_slot_duration,
-                  QtWidgets.QLabel("  平均"), self.spn_avg):
+        for w in (QtWidgets.QLabel("启停"), *self.chk_ch.values(), self.lbl_chan_live,
+                  QtWidgets.QLabel("光强"), self.spn_bright,
+                  QtWidgets.QLabel("每档"), self.spn_slot_frames, self.lbl_slot_duration):
             settings.addWidget(w)
-        settings.addWidget(self.lbl_avg, 1)
-        settings.addWidget(self.btn_reset)
-        root.addLayout(settings)
-        root.addLayout(self._build_bar2())
-        root.addWidget(self.lbl_chan)
+        settings.addStretch()
+        settings.addWidget(self.btn_cmd_ch2)
+        settings.addWidget(self.btn_cmd_stop)
+        debug.addLayout(settings)
+        baseline = QtWidgets.QHBoxLayout()
+        for w in (QtWidgets.QLabel("本通道 TOI 基线"), self.spn_bl_toi, self.btn_bl_apply,
+                  self.lbl_bl, self.lbl_auc):
+            baseline.addWidget(w, 1 if w is self.lbl_bl else 0)
+        debug.addLayout(baseline)
+        debug.addWidget(self.lbl_chan)
         # 短按钮按当前字体留出边距，给串口状态、基线和事件名留空间。
         for btn in (self.btn_refresh, self.btn_conn, self.btn_reset,
                     self.btn_bl_apply, self.btn_mark):
@@ -495,7 +847,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.lbl_cal = QtWidgets.QLabel()
         self.lbl_cal.setWordWrap(True)
         self._refresh_calibration()
-        root.addWidget(self.lbl_cal)
+        debug.addWidget(self.lbl_cal)
 
         # 大号读数
         mid = QtWidgets.QHBoxLayout()
@@ -527,28 +879,19 @@ class OnlineWindow(QtWidgets.QWidget):
         self.tbl.setMinimumWidth(self.tbl.verticalHeader().width()
                                  + 4 * (self.tbl.fontMetrics().horizontalAdvance("8,388,607") + 10))
         mid.addWidget(self.tbl, 1)
-        root.addLayout(mid)
-
-        # —— 主页：临床量四格，共用 x 轴（同一条 SRS 链、同一时刻）。
-        #    调试页：μa（反演中间量）。2026-10-26 前 μa 与 MBLL 占了主页两行。
-        self.tabs = QtWidgets.QTabWidget()
-        glw = pg.GraphicsLayoutWidget()
-        title = "TOI · 实验模式，红点为原始削顶影响的试算值" if self.mean_clip else "TOI"
-        self.p_toi = glw.addPlot(row=0, col=0, title=title)
-        self.p_toi.showGrid(x=True, y=True, alpha=0.3)
+        debug.addLayout(mid)
+        glw = self._build_home(home)
+        self.p_toi = glw.addPlot(row=0, col=0, colspan=2)
+        self.p_toi.showGrid(x=True, y=True, alpha=0.14)
         self.p_toi.setLabel("left", "TOI (%)")
-        self.p_toi.addLegend(offset=(-10, 8), labelTextSize="8pt")
-        # TOI 图**叠加所有通道** —— 左右对比是双通道脑氧的临床意义本身，
-        # 两条曲线不在同一张图上就比不了。
-        #
-        # 为什么只有这一张图叠加：4 通道 × ΔHbO/ΔHbR/ΔtHb = 12 条曲线没法读。
-        # 其余五张图只画"当前查看的通道"，由工具栏的「查看」下拉切换。
+        self._toi_legend = None
+        # 所有 TOI 共用时间轴。主页的派生量分左右两列，调试页跟随查看通道。
         self.c_toi_ch: dict[int, object] = {}
         self.c_clip_ch = {}
         for c in range(CHANNEL_MIN, CHANNEL_MAX + 1):
             cur = self.p_toi.plot(
                 pen=pg.mkPen(CHAN_COLOR[c],
-                             width=2 if c == self._view_ch else 1.6),
+                             width=2 if c in self.cards else 1.6),
                 name=f"TOI 通道 {c}")
             cur.setClipToView(True)
             self.c_toi_ch[c] = cur
@@ -561,14 +904,18 @@ class OnlineWindow(QtWidgets.QWidget):
         # 自动缩放，TOI 远高于警戒线时那条线会落在视野外，等于没画。
         self.c_bl_line = self.p_toi.plot(
             pen=pg.mkPen("#555555", width=1.4, style=QtCore.Qt.DashLine),
-            name="基线")
+            name="查看通道基线")
         self.c_auc_line = self.p_toi.plot(
             pen=pg.mkPen("#c0392b", width=1.4, style=QtCore.Qt.DotLine),
-            name=f"AUC 警戒线（参考×{1 - AUC_REL_DROP:.1f}）")
+            name=f"查看通道警戒线 ×{1 - AUC_REL_DROP:.1f}")
         # 第一个窗口攒满前画进度，而不是留一张空图 ——
         # 空图看起来是「坏了」，不是「在攒」。
         self.txt_toi = pg.TextItem(anchor=(0.5, 0.5), color="#8a5a00")
         self.p_toi.addItem(self.txt_toi)
+        self._build_trends(glw)
+        glw = pg.GraphicsLayoutWidget()
+        glw.setMinimumHeight(700)
+        debug.addWidget(glw, 1)
 
         # THI 绝对指数 = k·tHb，**不依赖基线**，开机就有；下面三格都要等基线。
         #
@@ -629,10 +976,7 @@ class OnlineWindow(QtWidgets.QWidget):
         # 一小时前的一次大波动会把 y 轴撑开，眼前的变化压成一条线。
         for p in (self.p_toi, self.p_thi, self.p_rel, self.p_idx, self.p_auc):
             p.setAutoVisible(y=True)
-        self.tabs.addTab(glw, "主页")
-
-        glw_dbg = pg.GraphicsLayoutWidget()
-        self.p_mua = glw_dbg.addPlot(row=0, col=0, title="各波长 μa（反演中间量）")
+        self.p_mua = glw.addPlot(row=0, col=0, title="各波长 μa（反演中间量）")
         self.p_mua.showGrid(x=True, y=True, alpha=0.3)
         self.p_mua.setLabel("left", "μa (cm⁻¹)")
         self.p_mua.setLabel("bottom", "时间 (s)")
@@ -643,9 +987,7 @@ class OnlineWindow(QtWidgets.QWidget):
         for c in self.c_mua.values():
             c.setClipToView(True)
         self.p_mua.setXLink(self.p_toi)
-        self.tabs.addTab(glw_dbg, "调试")
-
-        root.addWidget(self.tabs, 1)
+        self._refresh_home()
 
         self._refresh_ports()
         self._sync_avg()
@@ -778,16 +1120,12 @@ class OnlineWindow(QtWidgets.QWidget):
             "向通道 1 发送停止帧，保留该通道的光强和每档帧数。")
         self.btn_cmd_stop.clicked.connect(self._on_cmd_stop_ch1)
 
-        for w in (QtWidgets.QLabel("基线"), self.btn_capture,
-                  QtWidgets.QLabel("TOI"), self.spn_bl_toi, self.btn_bl_apply,
-                  self.lbl_bl, QtWidgets.QLabel("｜"),
-                  self.btn_auc_reset, self.lbl_auc, QtWidgets.QLabel("｜ 窗口"),
-                  self.cmb_span, QtWidgets.QLabel("｜ 事件"),
-                  self.txt_event, self.btn_mark):
-            bar.addWidget(w, 1 if w is self.lbl_bl else 0)
-        bar.addWidget(QtWidgets.QLabel("协议测试"))
-        bar.addWidget(self.btn_cmd_ch2)
-        bar.addWidget(self.btn_cmd_stop)
+        self.btn_capture.setText("抓取各路基线")
+        self.btn_auc_reset.setText("各路 AUC 复位")
+        for w in (self.btn_capture, self.btn_auc_reset, QtWidgets.QLabel("时间窗"),
+                  self.cmb_span, self.txt_event, self.btn_mark):
+            bar.addWidget(w)
+        bar.addStretch()
         return bar
 
     def _sync_slot_duration(self) -> None:
@@ -824,14 +1162,14 @@ class OnlineWindow(QtWidgets.QWidget):
         st = getattr(self.worker, "stream", None)
         return getattr(st, "n_active", 1) if st is not None else 1
 
-    def _cycles_per_s(self) -> float:
+    def _cycles_per_s(self, ch=None) -> float:
         """按当前组的完整灭灯间隔计时，兼容有无等待帧的固件。"""
         if self._fps <= 0:
             return 0.0
         st = getattr(self.worker, "stream", None)
         version = getattr(st, "wire_format", WIRE_LEGACY)
         if version == WIRE_GROUPED:
-            period = st.measured_cycle_seconds(self.channel())
+            period = st.measured_cycle_seconds(self.channel() if ch is None else ch)
             return 1 / period if period else 0.0
         return self._fps / frames_per_cycle(self._n_active(), version)
 
@@ -1017,6 +1355,10 @@ class OnlineWindow(QtWidgets.QWidget):
             cb.setChecked(run)
             cb.blockSignals(False)
         self._refresh_chan_label()
+        if ch in self.cards:
+            self.cards[ch].sync()
+        if ch == self._view_ch:
+            self._show_channel_settings()
 
     def _shortcut(self, ch: int, on: bool, name: str) -> None:
         """快捷按钮切换到目标组，复用开关的发帧逻辑。"""
@@ -1158,6 +1500,8 @@ class OnlineWindow(QtWidgets.QWidget):
         for control in (self.cmb_chan, self.spn_bright, *self.chk_ch.values(),
                         self.btn_cmd_ch2, self.btn_cmd_stop):
             control.setEnabled(not opening)
+        for card in self.cards.values():
+            card.sync()
 
     def _disconnect(self) -> None:
         self._bright_timer.stop()
@@ -1165,11 +1509,14 @@ class OnlineWindow(QtWidgets.QWidget):
         if worker is not None:
             worker.stop()
         self._stop_record()
+        for card in self.cards.values():
+            card.last_seen = None
         self._set_opening(False)
         self.btn_conn.setText("连接")
         self.lbl_tx.clear()
         self.lbl_chan_live.clear()
         self._fps = 0.0
+        self._refresh_home()
         self._sync_avg()
         self.lbl_link.setText("未连接")
 
@@ -1213,6 +1560,8 @@ class OnlineWindow(QtWidgets.QWidget):
         self._set_opening(False)
         # 新连接不能沿用上次的半档、暗参考、平均窗或基线。
         self._slot_by_ch = dict.fromkeys(CHANNELS_ALL, self._default_slot)
+        for card in self.cards.values():
+            card.last_seen = None
         self._reset()
         self.tb.t = self.tb.t0 = None
         self._frames = self._last_frames = self._fps = 0
@@ -1230,6 +1579,8 @@ class OnlineWindow(QtWidgets.QWidget):
             self._refresh_calibration()
             self._sync_avg()
             self._send_brightness()
+            for card in self.cards.values():
+                card.sync()
         self._start_record()
 
     def _on_failed(self, msg: str) -> None:
@@ -1302,6 +1653,7 @@ class OnlineWindow(QtWidgets.QWidget):
             self._n_chan_ok = 0
             self._n_chan_bad = 0
             self._chan_seen.clear()
+        self._refresh_home()
 
     # -- 反演 --------------------------------------------------------------
     # 扣暗 → 滑窗 → 稳健聚合 → compute_toi → 派生相对量 这一整条，
@@ -1330,6 +1682,7 @@ class OnlineWindow(QtWidgets.QWidget):
         need = self.spn_avg.value()
         if need != self._need_ui:
             self._resize(need)
+        received_at = time.monotonic()
         link = getattr(self.worker, "stream", None)
         want = self.channel()
         for f in frames:
@@ -1354,6 +1707,8 @@ class OnlineWindow(QtWidgets.QWidget):
                 continue              # 协议范围外的通道号：帧本身有问题
             pipe = self._pipe_for(f.channel)
             pipe._link = link
+            if f.channel in self.cards:
+                self.cards[f.channel].last_seen = received_at
             pipe.feed(f, need)
 
     def _resize(self, need: int) -> None:
@@ -1400,7 +1755,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.events.append((t, label))
         self.txt_event.clear()
         items = []
-        for p in (self.p_toi, self.p_thi, self.p_rel, self.p_idx, self.p_auc):
+        for p in (self.p_toi, self.p_thi, self.p_rel, self.p_idx, self.p_auc, *self.trend_plots):
             ln = pg.InfiniteLine(
                 pos=t, angle=90, pen=pg.mkPen("#e67e22", width=1.2),
                 label=label if p is self.p_toi else None,
@@ -1438,6 +1793,7 @@ class OnlineWindow(QtWidgets.QWidget):
     def _refresh(self) -> None:
         # 基线 / AUC 状态放在早退之前：开头 SRS 还没出点时，
         # 这一行正该说清「在等什么」。
+        self._refresh_home()
         self._refresh_bars()
         self._refresh_chan_label()
         # ⚠️ TOI 叠图画的是**所有通道**，与当前在看哪个无关 —— 必须放在下面
@@ -1521,12 +1877,6 @@ class OnlineWindow(QtWidgets.QWidget):
             self.c_bl_line.setData(x2 if b else [], [b.toi] * 2 if b else [])
             self.c_auc_line.setData(x2 if thr is not None else [],
                                     [thr] * 2 if thr is not None else [])
-            # 「最近 span 秒」。右端钉在最新一点，**不往后留空白** ——
-            # 记录比窗口短时（如选 1 小时但才测了 8 分钟），留空白会把曲线
-            # 挤到左边 14% 里看不清。不够 span 秒就显示全部。
-            span = SPAN_CHOICES[self.cmb_span.currentIndex()][1]
-            lo = ts[0] if span is None else max(ts[0], ts[-1] - span)
-            self.p_toi.setXRange(lo, max(ts[-1], lo + 1.0), padding=0.01)
 
         self._refresh_derived()
 
@@ -1536,6 +1886,16 @@ class OnlineWindow(QtWidgets.QWidget):
         不能共用当前通道的 ts —— 各通道的点数可能差一两个（扣暗要等
         下一个暗时隙，谁先到谁先出点），长度对不上 setData 会报错。
         """
+        visible = sorted(set(self.cards) | self._chan_seen)
+        if self._toi_legend != (visible, self._view_ch):
+            self._toi_legend = visible, self._view_ch
+            legend = [f'<b style="color:{CHAN_COLOR[c]}">━ CH{c}</b>' for c in visible
+                      if c in CHAN_COLOR]
+            legend += [f"CH{self._view_ch} 基线 (虚线)", "警戒线 (点线)"]
+            if self.mean_clip:
+                legend.append('<span style="color:#b42327">● 原始削顶影响的试算值</span>')
+            self.p_toi.setTitle("　　 ".join(legend), size="10pt")
+        histories = [p.t_hist for p in self.pipes.values() if p.t_hist]
         for c, cur in self.c_toi_ch.items():
             p = self.pipes.get(c)
             if p is None or not p.t_hist:
@@ -1552,6 +1912,15 @@ class OnlineWindow(QtWidgets.QWidget):
             if self.mean_clip:
                 marked = np.asarray(p.untrusted_hist, dtype=bool)[:n]
                 self.c_clip_ch[c].setData(times[marked], toi[marked])
+
+        if histories:
+            span = SPAN_CHOICES[self.cmb_span.currentIndex()][1]
+            hi = max(h[-1] for h in histories)
+            lo = min(h[0] for h in histories)
+            if span is not None:
+                lo = max(lo, hi - span)
+            self.p_toi.setXRange(lo, max(hi, lo + 1.0), padding=0.01)
+            self.p_toi.enableAutoRange(axis="y")
 
     def _blank_readouts(self) -> None:
         """把「当前查看通道」的读数全部抹成「—」。
@@ -1600,23 +1969,13 @@ class OnlineWindow(QtWidgets.QWidget):
         n = min((len(d) for d in self.win.values()), default=0)
         need = self._need
         # ⚠️ 坐标轴只有在**一条曲线都没有**时才劫持成「0~需要的周期数」。
-        #    这个写法是单通道时代的：那时图上本来就只有当前通道一条，
-        #    没出值就等于空图，轴怎么摆都行。现在 TOI 图叠着所有通道 ——
-        #    切到一个还在攒的通道就把轴按成 0~20，会让别的通道那条
-        #    （实测在 29~117 s）整个跑到视野外，看起来像"数据没了"。
-        #    2026-10-30 用户实测发现。
-        others = [p for c, p in self.pipes.items()
-                  if c != self._view_ch and p.t_hist]
+        # 不让还没出数的通道遮盖另一条 TOI 曲线。
+        others = any(p.t_hist for c, p in self.pipes.items() if c != self._view_ch)
         if others:
-            lo = min(p.t_hist[0] for p in others)
-            hi = max(p.t_hist[-1] for p in others)
-            span = SPAN_CHOICES[self.cmb_span.currentIndex()][1]
-            if span is not None:
-                lo = max(lo, hi - span)
-            self.p_toi.setXRange(lo, max(hi, lo + 1.0), padding=0.01)
-            self.p_toi.enableAutoRange(axis="y")
-            self.txt_toi.setPos((lo + max(hi, lo + 1.0)) / 2.0,
-                                self.p_toi.viewRange()[1][1])
+            self.txt_toi.setPos(self.p_toi.viewRange()[0][0], self.p_toi.viewRange()[1][1])
+            if self._view_ch in self.cards:
+                self.txt_toi.hide()
+                return
         else:
             self.p_toi.setXRange(0, max(need, 1), padding=0)
             self.p_toi.setYRange(0, 100, padding=0)
@@ -1638,12 +1997,8 @@ class OnlineWindow(QtWidgets.QWidget):
         eta = f"，还差 {(need - n) / cps:.0f} s" if cps > 0 else ""
         if self._starved:
             eta += "，上一轮不完整，检查 " + "、".join(self._starved)
-        self.txt_toi.setHtml(
-            "<div style='text-align:center;font-size:11pt'>"
-            f"<b>攒第一个平均窗　{n} / {need} 周期{eta}</b><br>"
-            "<span style='font-size:9pt;color:#8b8a84'>"
-            "不出半成品：单周期的 TOI 可偏 20 点以上（μa ∝ μeff² 使噪声有偏）。"
-            "要更快就把上面的「平均」调小</span></div>")
+        self.txt_toi.setText(f"CH{self.channel()} 攒第一个平均窗　{n} / {need} 周期{eta}"
+                             if mine else "等待通道数据")
         self.txt_toi.setVisible(True)
 
     def _refresh_bars(self) -> None:
@@ -1716,20 +2071,7 @@ class OnlineWindow(QtWidgets.QWidget):
             self.txt_rel.setVisible(True)
         else:
             self.txt_rel.setVisible(False)
-        # 历史照画（重抓基线时旧段不删，中间用 NaN 断开）
-        if self.td_hist:
-            ts = np.fromiter(self.td_hist, float, len(self.td_hist))
-            for k, c in self.c_rel.items():
-                y = np.fromiter(self.d_hist[k], float, len(self.d_hist[k]))
-                # ΔTHI 存的是比值（基线 = 1.00，MOC400 口径）。画图乘 100
-                # 换成百分比，才和同一格里的 ΔTOI 量级可比、共用一根 y 轴。
-                c.setData(ts, y * 100.0 if k == "d_thi" else y,
-                          connect="finite")
-        if self.ta_hist:
-            self.c_auc.setData(
-                np.fromiter(self.ta_hist, float, len(self.ta_hist)),
-                np.fromiter(self.auc_hist, float, len(self.auc_hist)),
-                connect="finite")
+        self._draw_derived(self.pipe, self.c_rel, self.c_auc)
 
     def closeEvent(self, e) -> None:                             # noqa: N802
         self._disconnect()
@@ -1765,7 +2107,7 @@ _install_forwarding(OnlineWindow)
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="在线 SRS —— 实时 TOI")
     ap.add_argument("--cal", action="append", metavar="PATH",
-                    help=f"标定 JSON，可重复给出不同通道的文件。默认 {DEFAULT_CAL}，none 表示 G=0")
+                    help="标定 JSON，可重复指定。默认按 CH1、CH2 加载独立标定，none 表示 G=0")
     ap.add_argument("--simulate", action="store_true", help="无硬件排练")
     ap.add_argument("--strict-clipping", action="store_true",
                     help="取样段任一原始帧削顶即排除整轮。默认按组均值判定，仅供实验")
@@ -1783,10 +2125,7 @@ def main(argv=None) -> int:
                     help="不自动连口、不自动下发档位")
     a = ap.parse_args(argv)
 
-    paths = a.cal or [DEFAULT_CAL]
-    if not a.cal and not (CAL_DIR / DEFAULT_CAL).exists() and not Path(DEFAULT_CAL).exists():
-        print(f"⚠ 找不到默认文件 {DEFAULT_CAL}，按未标定运行")
-        paths = ["none"]
+    paths = a.cal or list(DEFAULT_CALS.values())
     loaded = []
     try:
         validate_slot_frames(a.slot_frames)
