@@ -2,7 +2,7 @@
 """在线解码器 —— 连上设备，实时出 SRS 的 TOI 与派生相对量。
 
     python -m srs_cal.online --cal 标定_v1.json      # 用标定文件
-    python -m srs_cal.online                          # 默认按 CH1 / CH2 加载三波长试标定
+    python -m srs_cal.online                          # CH1 / CH2 仅补偿 4 cm 相对 3 cm 的 2.136 倍增益
     python -m srs_cal.online --strict-clipping        # 按原始帧削顶剔除整轮
     python -m srs_cal.online --slot-frames 100        # 使用每档 100 帧的标定时
     python -m srs_cal.online --cal none               # 无标定，只看相对变化
@@ -26,7 +26,7 @@ TOI 在首个滑窗收齐后每完成一轮更新一次，不依赖基线。
 `fnirs_pipeline.srs.BaselineManager`，这里只调方法、读状态。
 
 ⚠️ 当前标定的状态
-    默认使用 2026-12-23 两套 770/810/850 nm 试标定，可用 --cal 显式覆盖。
+    默认使用 770/810/850 nm，只补偿硬件增益。--cal 指定的标定完整替换默认补偿。
 
     **k/b 未标定。** 体模矩阵只能修两个探测器之间的增益失配（G），
     修不了 TOI 的绝对标度 —— 体模不含血红蛋白，测不出 SO₂ 的真值。
@@ -49,9 +49,10 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 _HERE = Path(__file__).resolve().parent
 CAL_DIR = _HERE / "标定参数"
-# 固定使用核对过通道号的文件，避免新试验文件自动替换已有配置。
-DEFAULT_CAL = "标定_20261223_CH1_三波长试标定.json"
-DEFAULT_CALS = {1: DEFAULT_CAL, 2: "标定_20261223_CH2_三波长试标定.json"}
+# 桌面端两组探头的电路增益比。仅在未指定 --cal 时使用。
+GAIN_4CM_OVER_3CM = 2.136
+# 手动加载旧试标定时仍检查对应的通道和波长。
+TRIAL_CALS = {ch: f"标定_20261223_CH{ch}_三波长试标定.json" for ch in (1, 2)}
 sys.path.insert(0, str(_HERE.parent))
 
 from srs_cal import calibration_const as CAL             # noqa: E402
@@ -125,11 +126,12 @@ def _mmss(seconds: float) -> str:
 
 
 class Calibration:
-    """标定文件。没有文件时退化为「未标定」，但绝不假装已标定。"""
+    """单通道反演配置。硬件补偿、文件标定和 G=0 三种模式互斥。"""
 
     def __init__(self, doc: dict | None = None, *,
                  wavelengths_nm: np.ndarray = hw.WAVELENGTHS_ACTIVE_NM) -> None:
         self.doc = doc or {}
+        self.hardware_ratio: float | None = None
         self.channel = self.doc.get("channel", CAL.CAL_CHANNEL)
         if type(self.channel) is not int or not CHANNEL_MIN <= self.channel <= CHANNEL_MAX:
             raise ValueError("标定文件通道号无效")
@@ -147,6 +149,19 @@ class Calibration:
         self.dark = None
         self.k = float(doc.get("k", 1.0)) if doc else 1.0
         self.b = float(doc.get("b", 0.0)) if doc else 0.0
+
+    @classmethod
+    def hardware_only(cls, channel: int) -> "Calibration":
+        # compute_toi 使用 slope - G。等价于在扣暗后将远端净光强除以增益比，
+        # 保留原 ADC 计数供质量检查，不再叠加仿体 G。
+        ratio = GAIN_4CM_OVER_3CM
+        g = -np.log10(ratio) / (RHO[1] - RHO[0])
+        wl = DEFAULT_WAVELENGTHS_NM
+        cal = cls({"channel": channel, "version": f"hardware-gain-{ratio:g}",
+                   "wavelengths_nm": wl.tolist(), "rho_cm": RHO.tolist(),
+                   "gain_correction": [float(g)] * len(wl)}, wavelengths_nm=wl)
+        cal.hardware_ratio = ratio
+        return cal
 
     def _check_wavelengths(self, doc: dict) -> str:
         """逐项验证波长，确保每个增益用到对应的反演波长。"""
@@ -179,6 +194,9 @@ class Calibration:
 
     def banner(self) -> tuple[str, bool]:
         """(提示文字, 是否可放心用)。"""
+        if self.hardware_ratio is not None:
+            return (f"通道 {self.channel} 仅补偿硬件增益（4 cm / 3 cm = {self.hardware_ratio:g} 倍）"
+                    " · 未使用仿体修正 · k/b 未标定，仅看趋势", False)
         if self.wl_error:
             # 波长集不符是**配置错误**，不是「忘了给标定」，措辞要分开。
             return (f"❌ 标定已拒绝加载：{self.wl_error}　"
@@ -205,12 +223,12 @@ class Calibration:
         if not isinstance(doc, dict):
             raise ValueError(f"标定文件 {path.name} 格式错误")
         wavelengths_nm = hw.srs_wavelengths(doc.get("wavelengths_nm", []))
-        if path.name in DEFAULT_CALS.values() and not np.array_equal(wavelengths_nm, DEFAULT_WAVELENGTHS_NM):
-            raise ValueError(f"默认标定文件 {path.name} 波长与桌面默认配置不匹配")
+        if path.name in TRIAL_CALS.values() and not np.array_equal(wavelengths_nm, DEFAULT_WAVELENGTHS_NM):
+            raise ValueError(f"试标定文件 {path.name} 波长与桌面默认配置不匹配")
         if not np.array_equal(doc.get("rho_cm", RHO), RHO):
             raise ValueError(f"标定文件 {path.name} 源探距离不匹配")
         cal = Calibration(doc, wavelengths_nm=wavelengths_nm)
-        if path.name in DEFAULT_CALS.values() and DEFAULT_CALS.get(doc.get("channel")) != path.name:
+        if path.name in TRIAL_CALS.values() and TRIAL_CALS.get(doc.get("channel")) != path.name:
             raise ValueError(f"{path.name} 内的标定通道号不符")
         if not np.isfinite([cal.k, cal.b]).all():
             raise ValueError(f"标定文件 {path.name} 的 k/b 非有限值")
@@ -334,7 +352,9 @@ class ChannelCard(QtWidgets.QFrame):
             control.setEnabled(enabled)
         self._set_running(enabled and w.chk_ch[self.ch].isChecked())
         cal = w._cal_for(self.ch)
-        if not cal.calibrated:
+        if cal.hardware_ratio is not None:
+            desc = f"CH{self.ch} 仅补偿硬件增益 {cal.hardware_ratio:g} 倍"
+        elif not cal.calibrated:
             desc = "未加载增益标定"
         else:
             source = "共用旧标定" if self.ch != cal.channel else f"CH{self.ch} 标定"
@@ -458,7 +478,7 @@ class ChannelCard(QtWidgets.QFrame):
 
 
 class OnlineWindow(QtWidgets.QWidget):
-    def __init__(self, cal: Calibration, simulate: bool = False,
+    def __init__(self, cal: Calibration | None = None, simulate: bool = False,
                  archive_dir=None, *, extra_calibrations=(),
                  slot_frames: int = DEFAULT_SLOT_FRAMES, mean_clip: bool = True) -> None:
         super().__init__()
@@ -466,6 +486,9 @@ class OnlineWindow(QtWidgets.QWidget):
         self._default_slot = validate_slot_frames(slot_frames)
         self._slot_by_ch = dict.fromkeys(CHANNELS_ALL, self._default_slot)
         self._opening = False
+        if cal is None:
+            cal = Calibration.hardware_only(1)
+            extra_calibrations = (Calibration.hardware_only(2), *extra_calibrations)
         self.cal = cal
         self.calibrations = {cal.channel: cal}
         for other in extra_calibrations:
@@ -1393,10 +1416,11 @@ class OnlineWindow(QtWidgets.QWidget):
         if not self.simulate:
             text += f"　｜ 每档 {self.slot_frames} 帧，" + burst_description(self.slot_frames)
             text += "　｜ 实验模式 · 按组均值判削顶" if self.mean_clip else "　｜ 严格模式 · 按原始帧判削顶"
-            if cal.calibrated and cal.doc.get("burst_method") != burst_method(self.slot_frames):
+            file_cal = cal.calibrated and cal.hardware_ratio is None
+            if file_cal and cal.doc.get("burst_method") != burst_method(self.slot_frames):
                 text += "。标定文件未确认使用同一处理方法，TOI 可能偏移，建议重新标定。"
                 ok = False
-            elif cal.calibrated and cal.doc.get("calibration_cycle_method") != CYCLE_METHOD:
+            elif file_cal and cal.doc.get("calibration_cycle_method") != CYCLE_METHOD:
                 text += "。标定未确认采用同样的时间戳和轮次处理。"
                 ok = False
         cfg = [flag.text for flag in self.quality.config_flags()
@@ -1471,7 +1495,10 @@ class OnlineWindow(QtWidgets.QWidget):
                 # 下发了不等于设备开了，而且通道是累加的（开 2 号时 1 号还在）。
                 "channel_sent": sent_ch,
                 "cal": self.cal.doc.get("version", "none"),
-                "cal_by_channel": {str(ch): c.doc.get("created") for ch, c in self.calibrations.items()},
+                "cal_by_channel": {str(ch): c.doc.get("created", c.doc.get("version"))
+                                   for ch, c in self.calibrations.items()},
+                "gain_correction_by_channel": {str(ch): c.gain.tolist() if c.gain is not None else None
+                                               for ch, c in self.calibrations.items()},
                 "shared_legacy_cal": self._share_legacy,
                 "wavelengths_active_nm": self.cal.wavelengths_nm.tolist(),
                 "rho_cm": [float(r) for r in RHO],
@@ -2107,7 +2134,8 @@ _install_forwarding(OnlineWindow)
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="在线 SRS —— 实时 TOI")
     ap.add_argument("--cal", action="append", metavar="PATH",
-                    help="标定 JSON，可重复指定。默认按 CH1、CH2 加载独立标定，none 表示 G=0")
+                    help=f"默认两路仅补偿 {GAIN_4CM_OVER_3CM:g} 倍硬件增益。"
+                         "指定 JSON 替换默认补偿，可重复指定。none 表示 G=0")
     ap.add_argument("--simulate", action="store_true", help="无硬件排练")
     ap.add_argument("--strict-clipping", action="store_true",
                     help="取样段任一原始帧削顶即排除整轮。默认按组均值判定，仅供实验")
@@ -2125,7 +2153,7 @@ def main(argv=None) -> int:
                     help="不自动连口、不自动下发档位")
     a = ap.parse_args(argv)
 
-    paths = a.cal or list(DEFAULT_CALS.values())
+    paths = a.cal or []
     loaded = []
     try:
         validate_slot_frames(a.slot_frames)
@@ -2145,7 +2173,7 @@ def main(argv=None) -> int:
             for message in cal.doc.get("caveats", []):
                 print(f"  ⚠ {message}")
         app = QtWidgets.QApplication(sys.argv if argv is None else [])
-        win = OnlineWindow(loaded[0], simulate=a.simulate, archive_dir=a.archive_dir,
+        win = OnlineWindow(loaded[0] if loaded else None, simulate=a.simulate, archive_dir=a.archive_dir,
                            extra_calibrations=loaded[1:], slot_frames=a.slot_frames,
                            mean_clip=not a.strict_clipping)
     except (OSError, ValueError, TypeError) as exc:

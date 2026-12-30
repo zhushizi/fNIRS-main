@@ -1,0 +1,155 @@
+{
+  "version": "B3-2.136-trial-v1",
+  "created": "2026-12-29T19:35:54",
+  "channel": 2,
+  "wavelengths_nm": [
+    770.0,
+    810.0,
+    850.0
+  ],
+  "rho_cm": [
+    3.0,
+    4.0
+  ],
+  "gain_correction": [
+    -0.3083802421720184,
+    -0.29157458262783,
+    -0.3144172990059121
+  ],
+  "k": 1.0,
+  "b": 0.0,
+  "source_blocks": [
+    "B3"
+  ],
+  "n_takes_per_block": 1,
+  "source_takes_by_block": {
+    "B3": 1
+  },
+  "source_records": [
+    {
+      "file": "标定采集_20261229_191058.xlsx",
+      "block": "B3",
+      "take": 1,
+      "timestamp": "2026-12-29 19:10:56",
+      "channel": 2,
+      "brightness_gear": "未知",
+      "slot_frames": 50,
+      "wire_format": "grouped",
+      "complete_cycles": 20,
+      "incomplete_cycles": 0,
+      "window_cycles": 20,
+      "kept_cycles": 20,
+      "clipped_cycles": 0,
+      "rejected_readings": 0,
+      "kept_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "sha256": "9c202cbf2003213035255e61eb190e86eef251e9af3e49c8b5d64a3e9c6bdbf9"
+    }
+  ],
+  "burst_method": "slot50-skip10-group10-mad5",
+  "calibration_cycle_method": "joint-mad5-positive-no-clip-v2",
+  "window_cycles": 20,
+  "mean_net_adc_by_block": {
+    "B3": [
+      [
+        949368.4306195431,
+        187788.83153768952
+      ],
+      [
+        978334.0974876713,
+        195979.5560531017
+      ],
+      [
+        1360883.8510301546,
+        301745.24990241526
+      ]
+    ]
+  },
+  "paired_correction": {
+    "method": "G_ch = -log10(2.136)/delta_rho + S_ch - (S_CH1 + S_CH2)/2",
+    "pair_id": "B3_20261229_gain2136_trial",
+    "nominal_gain_4cm_over_3cm": 2.136,
+    "common_gain_correction_per_cm": -0.32960124835651883,
+    "raw_slope_per_cm_by_channel": {
+      "1": [
+        0.6613230139666131,
+        0.6222230890861241,
+        0.623812719711882
+      ],
+      "2": [
+        0.7037650263356139,
+        0.6982764205435018,
+        0.6541806184130956
+      ]
+    },
+    "channel_offset_per_cm": [
+      0.0212210061845004,
+      0.03802666572868885,
+      0.01518394935060674
+    ],
+    "paired_record": {
+      "file": "标定采集_20261229_190912.xlsx",
+      "block": "B3",
+      "take": 1,
+      "timestamp": "2026-12-29 19:09:09",
+      "channel": 1,
+      "brightness_gear": 50,
+      "slot_frames": 50,
+      "wire_format": "grouped",
+      "complete_cycles": 20,
+      "incomplete_cycles": 0,
+      "window_cycles": 20,
+      "kept_cycles": 18,
+      "clipped_cycles": 0,
+      "rejected_readings": 3,
+      "kept_indices": [
+        1,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19
+      ],
+      "sha256": "95fd3679e9bd75cc4e1ff1fc208b5856ec8bfefe350af0d12f1eed1cf6dba109"
+    },
+    "brightness_gear_confirmed_by_operator": 50
+  },
+  "caveats": [
+    "B3 单次贴合，回放有暗电平异常，尚未跨体模验证。",
+    "已包含 2.136 倍补偿，勿重复除增益。",
+    "CH2 表中档位未知，操作者确认两路均为 50 档。",
+    "k/b 未标定，仅供趋势与工程对照。"
+  ]
+}

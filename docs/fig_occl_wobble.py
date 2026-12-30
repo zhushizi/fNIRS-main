@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""阻断记录的 TOI 稳定性 —— 必须在 online 的**生产配置**下评估。
+"""2026 年 10 月阻断记录回放，复现当时的双波长在线配置。
 
-产物：docs/验证图/阻断_波动来源.png
+产物：docs/历史资料/验证图/阻断_波动来源.png
 数据：software/srs_cal/原始归档/*.srsraw（2026-10-22 ~ 23）
 
 ⚠️ 本脚本的第一版（2026-10-23 晚）用 prev 扣暗 + 5 周期窗口做分析，
-   而 online 实际跑的是 **interp 扣暗 + N=20 滑动窗**。两者结论不同：
+   而当时 online 实际跑的是 **interp 扣暗 + N=20 滑动窗**。两者结论不同：
    前者把 0.0868 Hz 的窄带干扰原样留在数据里，「按光强分组」实际上
    分的是干扰的相位。更正后保留对比，作为「分析配置必须与生产一致」的证据。
 """
@@ -40,7 +40,7 @@ GEOM = hw.geometry(gain_correction=np.asarray(CAL["gain_correction"], float),
 
 
 def run(nm, mode=MODE_INTERP, avg=20, channel=None):
-    """复刻 online 的链路：DarkSubtractor → 滑动窗 → 稳健聚合 → compute_toi。
+    """复刻 2026 年 10 月 online 的链路：DarkSubtractor → 滑动窗 → 稳健聚合 → compute_toi。
 
     ⚠️ **必须限定一个采集通道**（2026-10-29）。这里只有一个 `DarkSubtractor`，
        而它只认 (λ, ρ)、不认通道 —— 多通道归档不筛就会把另一通道的暗时隙
@@ -99,7 +99,7 @@ Tp, I4p, TOIp, _ = run(NM, MODE_PREV, 5)               # 第一版分析用的�
 
 fig = plt.figure(figsize=(13.2, 10.4), dpi=130)
 fig.suptitle("阻断记录 20261023_150943_001（手臂勒紧，勒红）的 TOI 稳定性\n"
-             "评估必须用 online 的生产配置：interp 扣暗 + N=20 滑动窗",
+             "复核当时的 online 配置：interp 扣暗 + N=20 滑动窗",
              fontsize=13, fontweight="bold", y=0.975)
 
 # ---- ① 两种配置下的同一份数据 ----
@@ -108,7 +108,7 @@ ax1.plot(Tp, TOIp, "-", color="#c0392b", lw=1, alpha=.75,
          label=f"prev 扣暗 + 5 周期（**非生产配置**）  n={len(Tp)}  "
                f"std {TOIp.std():.2f}")
 ax1.plot(T, TOI, "-", color="#1b7837", lw=1.8,
-         label=f"interp 扣暗 + N=20（online 默认）  n={len(T)}  "
+         label=f"interp 扣暗 + N=20（10 月默认）  n={len(T)}  "
                f"std {TOI.std():.2f}")
 ax1.set_ylabel("TOI  (%O2)")
 ax1.set_ylim(55, 100)
@@ -183,7 +183,7 @@ fig.text(0.012, 0.012,
          fontsize=10, color="#333")
 
 fig.tight_layout(rect=[0, 0.035, 1, 0.945])
-out = HERE / "验证图" / "阻断_波动来源.png"
+out = HERE / "历史资料" / "验证图" / "阻断_波动来源.png"
 out.parent.mkdir(parents=True, exist_ok=True)
 fig.savefig(out, facecolor="white")
 print(f"已保存 {out}")

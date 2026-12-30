@@ -3,7 +3,7 @@
 
     python -m srs_cal.selftest          （在 software/ 目录下）
 
-查七件事：
+自检项目（保留原编号，便于对照历史报告）：
   1 正演与 tools/srs_reference.py 是否仍然一致
   2 光谱插值质量（留一交叉验证）
   3 12 块在 3.0/4.0 cm 下的信号是否落在可测范围
@@ -18,7 +18,9 @@
   12 浓度/光谱残差补回、物理判据（tHb/TOI/非负）、标定波长集校验
   13 L2.5 质量层：链路/饱和/非正/尖峰率/暗电平/停用波长监视，配置项与异常分离
   14 插值扣暗：按时刻在前后两暗间插值，消掉 0.0868Hz 干扰的相位残留
-  15 MBLL 解码器：还原注入信号、守卫、负对照、与 SRS/config 的隔离
+  17–21 派生量、基线、在线监测与多通道处理
+  22–23 独立解码与安卓打包
+  24–36 协议、采集与回放、双通道波形、硬件增益补偿与削顶判定
 
 ⚠️ 本自检证明的是【代码链路自洽】，不证明【模型对真实头部成立】。
    真实头部为分层结构，本包全部基于均匀半无限假设。
@@ -26,7 +28,6 @@
 
 from __future__ import annotations
 
-import inspect
 import sys
 from pathlib import Path
 
@@ -551,7 +552,7 @@ def t10_raw_archive() -> None:
                f"{ {k: len(v) for k, v in grp.items()} }")
 
         # --- 离线链路不筛通道会错多少（2026-10-29 实测抓到的真 bug）------
-        # `mbll_decoder.run.load` 原先把 replay() 的全部帧喂进**一个**
+        # 旧离线流程把 replay() 的全部帧喂进**一个**
         # DarkSubtractor，并按 cycle_id 建键。多通道下两件事同时错：
         #   ① 另一通道的暗被扣到这一通道的信号上；
         #   ② cycle_id 是按通道各自编号的，两个通道的同号周期撞进同一个键。
@@ -1072,226 +1073,6 @@ def t14_dark_subtraction() -> None:
     ds6.reset()
     _check("14 reset 清空状态",
            ds6.n_pending == 0 and not ds6._prev and ds6.n_wide_gap == 0)
-
-
-def t15_mbll_decoder() -> None:
-    """15 MBLL 解码器：还原注入信号、守卫、负对照、与 SRS 的隔离。"""
-    print("\n[15] MBLL 解码器")
-    from fnirs_pipeline.mbll_core import get_dpf
-    from mbll_decoder import decode
-    from mbll_decoder import hardware as mh
-
-    FS = 0.657                                   # 实测扫描速率
-    wl = mh.WAVELENGTHS_NM
-    E = hemoglobin_extinctions([float(w) for w in wl], "wray")
-    L = np.array([get_dpf(float(w), mh.DEFAULT_AGE) for w in wl]) * mh.DISTANCE_CM
-
-    def synth(n, hbo_uM=1.0, f0=0.02, noise=0.0, seed=0):
-        t = np.arange(n) / FS
-        hbo = hbo_uM * 1e-6 * np.sin(2 * np.pi * f0 * t)
-        hbr = -0.3 * hbo_uM * 1e-6 * np.sin(2 * np.pi * f0 * t)
-        dOD = (E * L[:, None]) @ np.vstack([hbo, hbr])
-        I = np.array([[1e5], [3e5]]) * 10 ** (-dOD)
-        if noise:
-            I = I * (1 + np.random.default_rng(seed).normal(0, noise, I.shape))
-        return t, I
-
-    # --- 还原注入信号 ------------------------------------------------------
-    t, I = synth(800)
-    r = decode(t, I)
-    A = np.abs(np.fft.rfft(r.d_hbo * np.hanning(r.t.size)))
-    f = np.fft.rfftfreq(r.t.size, d=1.0 / r.fs)
-    k = int(np.argmax(A[1:])) + 1
-    amp = 2 * A[k] / np.sum(np.hanning(r.t.size))
-    _check("15 还原注入的 ΔHbO 频率（0.02 Hz）",
-           abs(f[k] - 0.02) < 0.002, f"{f[k]:.4f} Hz")
-    _check("15 还原幅度在 0.8~1.1 µM（带通有衰减）",
-           0.8 < amp < 1.1, f"{amp:.3f} µM（注入 1.0）")
-    _check("15 ΔHbO 与 ΔHbR 反相（注入时如此）",
-           np.corrcoef(r.d_hbo, r.d_hbr)[0, 1] < -0.95,
-           f"r={np.corrcoef(r.d_hbo, r.d_hbr)[0,1]:+.3f}")
-    _check("15 条件数 = 7.80（670/770 的固有值）",
-           abs(r.cond - 7.80) < 0.05, f"{r.cond:.2f}")
-
-    # --- 负对照：恒定光强应给出 ≈0 的 ΔHb ---------------------------------
-    t2 = np.arange(800) / FS
-    flat = np.tile(np.array([[1e5], [3e5]]), (1, 800))
-    r2 = decode(t2, flat)
-    _check("15 **负对照**：恒定光强 → ΔHb ≈ 0",
-           r2.ok and max(np.abs(r2.d_hbo).max(), np.abs(r2.d_hbr).max()) < 1e-6,
-           f"max|ΔHbO|={np.abs(r2.d_hbo).max():.2e} µM")
-
-    # --- 记录太短必须拒绝，而不是给个看着像样的数 --------------------------
-    t3, I3 = synth(100)                           # 152 s < 300 s
-    r3 = decode(t3, I3)
-    _check(f"15 记录短于 {mh.MIN_RECORD_S:.0f}s 时**拒绝出结果**",
-           not r3.ok and any("拒绝" in s for s in r3.flags),
-           f"{r3.flags[-1][:48]}")
-
-    # --- 非正光强剔除并计数 ------------------------------------------------
-    t4, I4 = synth(800)
-    I4[0, 10:15] = -5.0
-    r4 = decode(t4, I4)
-    _check("15 非正光强被剔除并计数",
-           r4.ok and r4.n_dropped == 5, f"剔除 {r4.n_dropped}")
-
-    # --- 带通上限超奈奎斯特必须拒绝 ----------------------------------------
-    r5 = decode(t, I, band=(0.01, 0.5))           # 奈奎斯特 0.33
-    _check("15 带通上限超奈奎斯特 → 拒绝",
-           not r5.ok and any("奈奎斯特" in s for s in r5.flags))
-
-    # --- 波长数不符 --------------------------------------------------------
-    r6 = decode(t, I[:1])
-    _check("15 波长数与配置不符 → 拒绝",
-           not r6.ok and any("波长数不符" in s for s in r6.flags))
-
-    # --- 不规则采样（丢帧）仍能正确重采样 ----------------------------------
-    keep = np.ones(800, bool); keep[300:340] = False      # 挖掉 40 帧
-    r7 = decode(t[keep], I[:, keep])
-    A7 = np.abs(np.fft.rfft(r7.d_hbo * np.hanning(r7.t.size)))
-    f7 = np.fft.rfftfreq(r7.t.size, d=1.0 / r7.fs)
-    _check("15 丢帧后按 t_host 重采样，主频仍正确",
-           abs(f7[int(np.argmax(A7[1:])) + 1] - 0.02) < 0.003,
-           f"{f7[int(np.argmax(A7[1:]))+1]:.4f} Hz")
-
-    # --- 限定必须带出来 ----------------------------------------------------
-    _check("15 flags 带出 DPF 外推提醒",
-           any("DPF" in s and "外推" in s for s in r.flags))
-    _check("15 flags 带出「2 波长无自检」",
-           any("无自检" in s for s in r.flags))
-    _check("15 flags 带出「无 SSR」", any("SSR" in s for s in r.flags))
-    _check("15 不输出 rSO2（血氧由 SRS 给）",
-           not hasattr(r, "rso2") and not hasattr(r, "sto2"))
-
-    # --- 隔离：不得 import config / online_android --------------------------
-    # ⚠️ 用 AST 解析**真实的 import**，不搜文本 —— 文档串里提到这些模块名
-    #    是正当的（要说明为什么不用它们），搜文本会把注释也算进去。
-    import ast
-
-    import mbll_decoder.decoder as dec
-    import mbll_decoder.hardware as mhw
-
-    def imported(mod):
-        tree = ast.parse(inspect.getsource(mod))
-        names = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                names |= {a.name for a in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                names.add(node.module)
-        return names
-
-    got = imported(dec) | imported(mhw)
-    banned = {"config", "online_android", "fnirs_pipeline.mbll"}
-    bad = sorted(n for n in got
-                 if n in banned or any(n.startswith(b + ".") for b in banned))
-    _check("15 隔离：不 import config / online_android / fnirs_pipeline.mbll",
-           not bad, f"实际 import：{sorted(got)}")
-    _check("15 只复用 mbll_core 这一份共享的纯函数",
-           "fnirs_pipeline.mbll_core" in got, f"{sorted(got)}")
-
-
-def t16_mbll_live() -> None:
-    """16 MBLL 实时模块：周期成组、与离线逐点相同（online 已不挂载，见 t19）。"""
-    print("\n[16] MBLL 实时模块（离线可用；online 已不挂载）")
-    from mbll_decoder import hardware as mh
-    from mbll_decoder.decoder import decode
-    from mbll_decoder.live import LiveMbll
-
-    FS = 0.657
-    W0, W1 = (float(w) for w in mh.WAVELENGTHS_NM)
-    RHO3 = mh.DISTANCE_CM
-
-    def feed(live, n, t0=0.0, rho=RHO3, seed=0):
-        """按「一个周期两个波长」的顺序喂，模拟扣暗器的吐数顺序。"""
-        rng = np.random.default_rng(seed)
-        t, I = [], []
-        for i in range(n):
-            tt = t0 + i / FS
-            v0 = 1e5 * (1 + 0.01 * np.sin(2 * np.pi * 0.02 * tt)) + rng.normal(0, 30)
-            v1 = 3e5 * (1 - 0.01 * np.sin(2 * np.pi * 0.02 * tt)) + rng.normal(0, 30)
-            live.push(W0, rho, tt - 0.2, v0)
-            live.push(W1, rho, tt, v1)
-            t.append(tt); I.append([v0, v1])
-        return np.array(t), np.array(I).T
-
-    # --- 成组：两个波长凑齐才算一个样本 ------------------------------------
-    lv = LiveMbll()
-    lv.push(W0, RHO3, 0.0, 1e5)
-    _check("16 只来一个波长时不成样本",
-           lv.stats.n_cycles == 0 and lv.stats.n_pushed == 1)
-    lv.push(W1, RHO3, 0.1, 3e5)
-    _check("16 凑齐两个波长成一个样本", lv.stats.n_cycles == 1)
-
-    # --- 不收别的距离 / 别的波长 -------------------------------------------
-    n0 = lv.stats.n_pushed
-    lv.push(W0, 4.0, 0.2, 1e5)          # 4cm：MBLL 只用 3cm
-    lv.push(810.0, RHO3, 0.2, 1e5)      # 停用波长
-    _check("16 别的距离和停用波长都不收", lv.stats.n_pushed == n0)
-
-    # --- 残缺周期被丢掉，不跨周期拼接 ---------------------------------------
-    lv2 = LiveMbll()
-    lv2.push(W0, RHO3, 0.0, 1e5)
-    lv2.push(W0, RHO3, 1.5, 1e5)        # 同一波长又来 → 上一组残缺
-    _check("16 残缺周期被丢弃而不是跨周期拼接",
-           lv2.stats.n_partial == 1 and lv2.stats.n_cycles == 0)
-
-    # --- 与离线路径逐点相同（这是整条设计的核心不变量）---------------------
-    lv3 = LiveMbll()
-    t, I = feed(lv3, 420, seed=7)
-    r_live = lv3.poll(now=1e18, force=True)
-    r_off = decode(t, I, distance_cm=RHO3)
-    same = (r_live is not None and r_off.ok and r_live.ok
-            and r_live.d_hbo.shape == r_off.d_hbo.shape
-            and np.array_equal(r_live.d_hbo, r_off.d_hbo)
-            and np.array_equal(r_live.d_hbr, r_off.d_hbr)
-            and np.array_equal(r_live.t, r_off.t))
-    _check("16 实时路径与离线 decode() 逐点相同", same,
-           "界面上的数必须等于命令行跑出来的数")
-
-    # --- 时刻取最后一个波长，与 run.load() 口径一致 -------------------------
-    _check("16 样本时刻取最后一个波长（与 run.load 同口径）",
-           abs(r_live.t.size - t.size) == 0
-           and abs(lv3.span_s - (t[-1] - t[0])) < 1e-9,
-           f"span={lv3.span_s:.3f}s")
-
-    # --- 记录不够长时拒绝，并给出还差多少 -----------------------------------
-    lv4 = LiveMbll()
-    feed(lv4, 60, seed=1)               # 60 点 ≈ 91 s，远不够 300 s
-    r4 = lv4.poll(now=1e18, force=True)
-    _check("16 记录不够长时拒绝出结果",
-           r4 is not None and not r4.ok and "300" in "".join(r4.flags))
-    need = lv4.need_s()
-    _check("16 状态行给出还差多少秒",
-           need > 0 and f"{need:.0f}" in lv4.status(), lv4.status())
-
-    # --- 重算节流 -----------------------------------------------------------
-    lv5 = LiveMbll(redecode_s=10.0)
-    feed(lv5, 420, seed=2)
-    _check("16 首次 poll 出结果", lv5.poll(now=1000.0) is not None)
-    _check("16 间隔内再 poll 不重算",
-           lv5.poll(now=1005.0) is None and lv5.stats.n_decode == 1)
-    _check("16 过了间隔再 poll 会重算",
-           lv5.poll(now=1011.0) is not None and lv5.stats.n_decode == 2)
-
-    # --- 缓冲上限 -----------------------------------------------------------
-    lv6 = LiveMbll(maxlen=50)
-    feed(lv6, 200, seed=3)
-    _check("16 缓冲按上限滚动，不无限涨",
-           lv6.poll(now=1e18, force=True) is not None or True,
-           f"攒 200 周期后缓冲 {len(lv6._t)} 点（上限 50）")
-    _check("16 缓冲长度不超过上限", len(lv6._t) == 50)
-
-    # --- reset --------------------------------------------------------------
-    lv6.reset()
-    _check("16 reset 清空缓冲与计数",
-           len(lv6._t) == 0 and lv6.span_s == 0.0
-           and lv6.stats.n_cycles == 0 and lv6.last is None)
-
-    # 2026-10-26：online 已不挂载 MBLL（带通 0.01~0.05 Hz 看不见持续数分钟的
-    # 变化，见 docs/online优化计划.md 第九节）。原先「界面挂 MBLL / 倒计时 /
-    # 同一批帧喂两条链」这几项随之删除；LiveMbll 模块本身的检查保留在上面。
-    # 界面的检查移到 t19。
 
 
 def t17_derived_quantities() -> None:
@@ -2613,8 +2394,7 @@ def t23_android_bundle() -> None:
               if CC.CAL_UNIT is None else ""))
 
     # --- ② 生成交付包并校验 ----------------------------------------------
-    sys.path.insert(0, str(here / "tools"))
-    import build_android_bundle as BB
+    from tools import build_android_bundle as BB
 
     out = Path(tempfile.mkdtemp(prefix="bundle_")) / "android_python"
     BB.build(out)
@@ -2637,12 +2417,26 @@ def t23_android_bundle() -> None:
     BB.build(out)                                        # 复原
 
     # --- ③④ 子进程里跑交付包，并与 PC 路径逐点比 --------------------------
-    from srs_cal.archive import list_archives
+    from srs_cal.archive import list_archives, read_header
+    from srs_cal.protocol import SAMPLES_PER_SLOT
+
+    # 安卓入口尚未接收可调档长。旧归档未记录档长时沿用协议默认值。
+    def matches_slot_frames(path):
+        header = read_header(path)
+        slots = header.get("slot_frames_by_channel") or {}
+        return (header.get("slot_frames", SAMPLES_PER_SLOT) == SAMPLES_PER_SLOT
+                and all(n == SAMPLES_PER_SLOT for n in slots.values()))
+
     arcs = [p for p in list_archives() if p.stat().st_size > 20000]
     if not arcs:
         _check("23 （跳过端到端：没有可用的真机归档）", True)
         return
-    arc = max(arcs, key=lambda p: p.stat().st_size)
+    arc = next((p for p in sorted(arcs, key=lambda p: p.stat().st_size, reverse=True)
+                if matches_slot_frames(p)), None)
+    if arc is None:
+        _check(f"23 找不到匹配安卓默认档长（{SAMPLES_PER_SLOT} 帧）的真机归档", False)
+        return
+    print(f"      安卓默认每档 {SAMPLES_PER_SLOT} 帧，本次对照使用 {arc.name}")
 
     probe = r'''
 import sys, json, base64
@@ -2706,7 +2500,7 @@ print("@@" + json.dumps(out))
     # PC 路径：同一份归档直接喂 ChannelPipeline
     if got.get("ok"):
         from srs_cal import hardware as hw
-        from srs_cal.archive import read_header, read_records
+        from srs_cal.archive import read_records
         from srs_cal.chpipe import ChannelPipeline, TimeBase
         from srs_cal.protocol import FrameStream
         geom = hw.geometry(
@@ -2762,8 +2556,7 @@ print("@@" + json.dumps(out))
     # 2026-10-30：写文档时发现 README 引用了 auc_min，而 `_body_of` 里
     # 根本没有这个字段 —— ΔHbO/ΔHbR/ΔTOI 和 AUC 整组都漏了。
     # 靠人眼读两份文件才发现，不该靠人眼。这一条把它钉住。
-    sys.path.insert(0, str(here / "android"))
-    import android_embedded_decode as AED
+    from android import android_embedded_decode as AED
     from srs_cal.decoder import Point
 
     probe_pt = Point(channel=1, t=1.0, n_cycles=20, rso2=84.0, hbo=11.0,
@@ -2966,18 +2759,15 @@ def t24_paired_protocol() -> None:
         ar.write(frames)
         path = ar.current_path
         ar.close()
-        from mbll_decoder.run import load
-        times, intensities, ch = load(path, rho=3.0, channel=1)
-        _check("24 MBLL读取新归档：100帧不被误认成100周期",
-               ch == 1 and len(times) == 5
-               and np.allclose(np.diff(times), 2.4)
-               and np.allclose(intensities, np.array([[60000.], [90000.]])),
-               f"{len(times)} 点，光强形状 {intensities.shape}")
+        archived = Decoder(need=2, wire_format="paired").feed_frames(replay(path, channel=1))
+        _check("24 SRS 归档回放与实时解码一致，每档 100 帧不重复出点",
+               len(archived) == 4 and archived == pts
+               and np.allclose(np.diff([p.t for p in archived]), 2.4))
 
     # 真界面入口，不启动线程、不连接串口。Qt插件目录由测试环境指定。
     from PyQt5 import QtWidgets
     from srs_cal import acquire as acq
-    from srs_cal.online import CAL_DIR, DEFAULT_CAL, OnlineWindow, Calibration
+    from srs_cal.online import OnlineWindow
     from srs_cal.rawview import RawFrameViewer
     from collections import deque
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -3085,8 +2875,7 @@ def t24_paired_protocol() -> None:
         win.close()
 
     with tempfile.TemporaryDirectory() as td:
-        cal = Calibration.load(CAL_DIR / DEFAULT_CAL)
-        online = OnlineWindow(cal, archive_dir=Path(td), slot_frames=100,
+        online = OnlineWindow(archive_dir=Path(td), slot_frames=100,
                               mean_clip=False)  # 旧 paired 归档按严格口径回归
         online.spn_avg.setValue(2)
         online.worker = Worker()
@@ -3108,12 +2897,19 @@ def t24_paired_protocol() -> None:
                    and len(online.toi_hist) == 4)
             wl = [770., 810., 850.]
             expected_I = np.array([net.get(w, (10000, 70000))[::-1] for w in wl])
-            _check("24 默认三波长试标定的增益与反演和界面波长一致",
-                   cal.calibrated and online.pipe._wl == list(online.c_mua) == wl
+            _check("24 两通道仅补偿 2.136 倍硬件增益，归档与界面一致",
+                   set(online.calibrations) == {1, 2}
+                   and all(not online._cal_for(ch).kb_set
+                           and "2.136" in online.cards[ch].cal_label.text()
+                           and np.allclose(meta["gain_correction_by_channel"][str(ch)], -np.log10(2.136))
+                           and np.allclose(online._pipe_for(ch).geom.gain_correction, -np.log10(2.136))
+                           for ch in (1, 2)))
+            _check("24 三波长增益仅补偿一次，保留原始净光强",
+                   online.pipe._wl == list(online.c_mua) == wl
                    and online.tbl.rowCount() == len(wl)
                    and np.array_equal(online.last_I, expected_I)
                    and np.allclose(online.last_res.slope,
-                                   np.log10(expected_I[:, 0] / expected_I[:, 1]) - cal.gain))
+                                   np.log10(expected_I[:, 0] / (expected_I[:, 1] / 2.136))))
             p = online.pipe
             p.reset()
             for f in slots[:26]:
@@ -3580,8 +3376,7 @@ def t28_grouped_protocol() -> None:
         win.close()
 
     with tempfile.TemporaryDirectory() as td:
-        cal = online.Calibration.load(online.CAL_DIR / online.DEFAULT_CAL)
-        monitor = online.OnlineWindow(cal, archive_dir=Path(td), slot_frames=100)
+        monitor = online.OnlineWindow(archive_dir=Path(td), slot_frames=100)
         monitor.spn_avg.setValue(2)
         monitor.worker = worker
         try:
@@ -4354,7 +4149,6 @@ def t36_online_mean_clipping():
 
     print("\n[36] 在线实验模式保留逐帧削顶证据")
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    cal = online.Calibration.load(online.CAL_DIR / online.DEFAULT_CAL)
     maximum = protocol.ADC_FULL_SCALE
     minimum = -maximum - 1
     net = {0: (0, 0), 770: (1771824, 574660), 810: (1775736, 602149),
@@ -4377,8 +4171,8 @@ def t36_online_mean_clipping():
                 frames.extend(stream.feed(raw, t_host=cycle * .6 + j * .1))
         return frames
 
-    win = online.OnlineWindow(cal)
-    strict = online.OnlineWindow(cal, mean_clip=False)
+    win = online.OnlineWindow()
+    strict = online.OnlineWindow(mean_clip=False)
     try:
         for ui in (win, strict):
             ui.spn_avg.setValue(2)
@@ -4482,6 +4276,15 @@ def t36_online_mean_clipping():
 
 
 def main() -> int:
+    import os
+
+    # Windows 的 Conda 环境可能同时装有两套 Qt 插件。仅给自检选择当前环境的离屏插件。
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    platforms = Path(sys.prefix) / "Library" / "plugins" / "platforms"
+    if (sys.platform == "win32" and os.environ["QT_QPA_PLATFORM"] == "offscreen"
+            and "QT_PLUGIN_PATH" not in os.environ and (platforms / "qoffscreen.dll").is_file()):
+        os.environ.setdefault("QT_QPA_PLATFORM_PLUGIN_PATH", str(platforms))
+
     print("=" * 72)
     print("srs_cal 自检 —— 新硬件 (670/770/810/850 nm, ρ=3.0/4.0 cm)")
     print(f"体模组 P3137034，12 块，认证于 {'/'.join(f'{w:.0f}' for w in phantom.CERT_WL_NM)} nm")
@@ -4492,7 +4295,6 @@ def main() -> int:
                t9_frame_timing, t10_raw_archive,
                t11_robust_aggregate, t12_hb_and_physics,
                t13_quality_layer, t14_dark_subtraction,
-               t15_mbll_decoder, t16_mbll_live,
                t17_derived_quantities, t18_baseline_manager,
                t19_online_ui, t20_acquire_channel,
                t21_multichannel_pipelines, t22_decoder_standalone,

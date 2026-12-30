@@ -1,6 +1,6 @@
 # fNIRS 上位机
 
-当前 3 cm / 4 cm 双探测器样机使用 [SRS 串口程序](software/srs_cal/)。查看实时 TOI 请运行 `srs_cal.online`。开发计划见 [Online 第三轮](docs/online优化计划_第三轮.md)，体模、验证和安卓资料见 [文档索引](docs/README.md)。
+当前 3 cm / 4 cm 双探测器样机使用 [SRS 串口程序](software/srs_cal/)。查看实时 TOI 请运行 `srs_cal.online`。参见 [Online 算法与优化计划](docs/Online算法与优化计划.md)、[硬件增益与体模交叉验证](docs/SRS硬件增益与体模交叉验证.md)和[文档索引](docs/README.md)。
 
 ## 常用操作
 
@@ -96,7 +96,7 @@ python -m srs_cal.selftest                 # 无需连接硬件
 |---|---|---|
 | 桌面 SRS 采集与在线计算 | [acquire.py](software/srs_cal/acquire.py) · [online.py](software/srs_cal/online.py) | [srs_cal/protocol.py](software/srs_cal/protocol.py) · 460800 波特率，远近端同帧，五波长采集，默认 770 / 810 / 850 nm 反演 |
 | 安卓端本地 SRS 解码 | [接入说明](software/android/README_安卓接入.md) · [decoder.py](software/srs_cal/decoder.py) | 共用 SRS 协议和 [通道处理](software/srs_cal/chpipe.py)，当前内置 [670 / 770 nm 标定常数](software/srs_cal/calibration_const.py) |
-| MBLL 相对量分析 | [mbll_decoder/run.py](software/mbll_decoder/run.py) | 读取原始归档，输出 ΔHbO 和 ΔHbR，使用 [独立配置](software/mbll_decoder/hardware.py) |
+| 旧设备 MBLL 相对量计算 | [fnirs_pipeline/mbll.py](software/fnirs_pipeline/mbll.py) · [软件验证报告](docs/历史资料/软件验证报告.md) | 供旧设备处理流程调用。当前桌面 Online 的 ΔHbO、ΔHbR 由 SRS 反演结果减去各路基线得到。 |
 | 旧设备，安卓 TCP 转发至 PC | [fNIRS_processing.py](software/fNIRS_processing.py) · [处理流程](software/fNIRS_processing_pipeline.md) | [protocol.py](software/protocol.py) 和 [config.py](software/config.py) · 3 cm / 1 cm，每帧一个探测器 |
 
 两套设备都使用 26 字节帧，波长码和 ADC 字段不同。当前样机采用灭灯加五个波长，档内采样率 500 Hz。每档 50 帧时单组每轮约 0.6 秒，双组每轮约 1.1 秒。每档 100 帧时分别约 1.2 秒和 2.2 秒。
@@ -115,7 +115,7 @@ python -m srs_cal.calibrate_srs --data "srs_cal/标定采集/20261215" --channel
 - 新采集表保留接收时刻、周期号和削顶数。离线使用档均值 adc_raw，复用在线严格模式的相邻全灭插值、完整轮配对、取样段削顶排除及联合 MAD。默认采集 210 个亮档均值以覆盖 20 轮及末端全灭。旧单组六档表按名义时刻近似，无法恢复档内 100 帧。无通道号的旧表只用 `--legacy` 对照。
 - `--emit-cal` 自动在标定参数目录按通道、波长、时间生成 JSON 与同名 Markdown 报告，也可显式指定输出文件。省略该选项仅打印报告，`--report 文件.md` 可单独保存，`--fig` 另存验证图。留一 μa 相对误差衡量体模反演，不能作为血氧准确度。
 - 在线加载用 `python -m srs_cal.online --cal "通道1.json" --cal "通道2.json" --no-autostart`。可仅传一份，同窗口各通道需选择相同的波长组合。新文件按通道分配，其他通道按 G=0 提示未标定。单独使用无通道字段的历史 JSON 时，保留原有共享标定和跨通道警告。
-- **桌面在线**默认加载 [五块三波长试标定](software/srs_cal/标定参数/标定_20261211_五块三波长_排除C2试标定.json)。生成新 JSON 不会自动切换桌面默认文件或安卓内置常数。当前 TOI 仅供工程趋势验证。
+- **桌面在线**在未指定 `--cal` 时，CH1、CH2 均对 770、810、850 nm 做一次 4 cm 相对 3 cm 的 **2.136 倍硬件增益补偿**。指定参数文件会替换默认补偿，`--cal none` 使用 G=0。生成 JSON 不会改变启动配置或安卓内置常数。当前 k、b 未做绝对值定标，TOI 仅供工程趋势验证。见 [A3、B3 回放](docs/SRS硬件增益与体模交叉验证.md)。
 - **共享计算**在 [fnirs_pipeline](software/fnirs_pipeline/)，包括 [SRS 反演](software/fnirs_pipeline/srs.py) 和 [消光系数表](software/fnirs_pipeline/tables/)。[tools](software/tools/) 包含独立验证、常数生成与 [安卓打包脚本](software/tools/build_android_bundle.py)。`software/dist/` 是本机交付副本，版本可能与源码不同。
 
 <details>

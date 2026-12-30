@@ -1,5 +1,25 @@
 # fNIRS SRS 解码器 —— 安卓接入说明
 
+## 交付范围与版本核对
+
+截至 2026-12-30，本文描述仓库中的 Python 解码包。目标 APK 的串口配置、界面和真机联调结果需要单独核实。
+
+| 项目 | 安卓交付包 | 桌面 Online 默认 |
+|---|---|---|
+| 探测距离、采集波长 | 3 cm / 4 cm，670、770、810、850、950 nm | 相同 |
+| 反演波长 | 670、770 nm | 770、810、850 nm |
+| 增益 | `srs_cal/calibration_const.py` 内置 v5 双波长参数，沿用 CH1 标定 | CH1、CH2 分别补偿一次 2.136 倍硬件增益 |
+| 每档帧数 | 100，双组 20 轮约 44 秒 | 50，双组 20 轮约 22 秒 |
+| 取样段削顶 | 逐帧严格排除 | 默认按组均值判定，可切换为严格模式 |
+
+两个入口都未做 k、b 绝对定标。前臂实验仅用于观察动态响应。不要直接把桌面 50 帧数据送给当前 100 帧配置，解码器会把不完整档排除。下文的协议和数值示例均以安卓入口为准。
+
+### 生成与核验
+
+从仓库根目录运行 `python software/tools/build_android_bundle.py`，默认输出 `software/dist/android_python/`，也可提供单独的输出目录。脚本按源清单生成文件并执行校验。交付时保留 `BUNDLE.json`，核对来源提交、工作区修改标记和各文件 SHA-256。修改源文件后重新生成，避免单独编辑交付副本。
+
+运行 `python software/srs_cal/selftest.py`。第 22 组检查算法依赖，第 23 组核对标定常数、生成包、改动检出、子进程和 PC 同参数回放。记录档长、归档名和非零比对点数。2026-12-30 本机回放 `20261215_112005.srsraw`（旧 paired 协议，每档 100 帧）得到单通道 240 点，TOI 逐点相同。该结果不覆盖新 grouped 双通道 50 帧配置和 APK 真机。
+
 ## 串口数据协议（grouped）
 
 安卓串口改为 **460800 baud、8N1**，每组档内采样率 **500 Hz**。
@@ -45,20 +65,15 @@ Python包更新不能代替安卓Java侧的波特率设置，Java打开串口时
 ```
 app/src/main/python/
     android_embedded_decode.py      ← 入口，Java 调它
-    srs_cal/                        ← 8 个文件
+    srs_cal/                        ← 9 个文件
     fnirs_pipeline/                 ← 5 个文件
 ```
 
-旧的那六个文件（`config.py` / `protocol.py` / `fNIRS_processing.py` /
-`host_tcp_protocol.py` / `algorithm.py` / 旧 `android_embedded_decode.py`）
-**与本包互不冲突**，可以留着；只有 `android_embedded_decode.py` 同名，
-需要覆盖（旧那份是 940/660 单探测器那一代的，见 §七）。
+入口文件 `android_embedded_decode.py` 必须来自同一份交付包。旧 APK 曾把编号 01/02 解释为 940/660 nm 并把负 ADC 当作无符号数。2026-10-30 的兼容性检查中，24 个波长映射全部错误，24 个 ADC 中 13 个解错。另一套 3 cm / 1 cm TCP 程序的编号 01 指 850 nm，也不能用于解析当前设备。迁移时同时检查协议版本、暗档、距离顺序、ADC 符号和通道分发。
 
 ### 依赖
 
-**只需要 `numpy`。** 不需要 pandas / scipy / 任何界面库。
-`build.gradle` 里现有的 `chaquopy { pip { install … } }` 已经包含 numpy，
-**不用改 gradle**。
+解码包第三方依赖仅有 `numpy`。在目标 APK 的 Chaquopy 环境中核实安装及版本，可用握手返回的 `python`、`numpy` 字段做现场核对。
 
 ---
 
@@ -263,7 +278,7 @@ AUC            = ∫ max(警戒线 − TOI, 0) dt     ← 单位 %·min，字段
 `ref_toi` 为空时（还没有基线、或从未复位过）**AUC 不累计**，
 包里的 `auc_min` / `auc_below_s` 是 `null`。
 
-### 3.4 `bye`
+### 3.5 `bye`
 
 回 `bye_ack`，body 里有 `stats`：
 
@@ -448,22 +463,9 @@ Python 侧**绝不向 Java 抛异常**（JNI 那头只会变成一条没有上�
 
 ---
 
-## 七、下发指令：**还差一个字节，在 Java 这边**
+## 七、Java 侧按通道下发指令
 
-Python 侧**没有下行通路**（串口在 Java 手里），这里只负责造字节。
-
-你们现有的 `build_command_frame` 造出来是：
-
-```
-55 AA 1A 01 01 C8 00 00 … 00 <校验>
-         ↑  ↑  ↑  ↑
-      帧标识 启停 光强 通道 ← 恒为 0x00
-```
-
-**byte6（通道）恒为 0x00**。而本设备的通道是**累加**的 —— 开了 2 号，
-1 号仍在跑；没有这个字节就没有任何办法单独关掉某一个通道。
-
-用这个代替，不用自己拼：
+Java 负责串口写入，Python 的 `build_command_hex` 返回完整十六进制指令。旧版函数把 byte6 固定为 0，迁移时须改为目标通道编号，同时传输 byte7 的档长。启动通道 2 后通道 1 仍会运行，停止时也需要单独指定通道。
 
 ```java
 String hex = Python.getInstance()
@@ -494,5 +496,7 @@ String hex = Python.getInstance()
 5. `n_short_cycles` 是 0 → 没丢帧
 6. 界面上能看到 `calibrated=false` 的提示 → §5.1 落实了
 7. 关掉某个通道后，该通道不再有 `live_analysis_batch` → §七 的字节加对了
+8. `live_analysis_batch` 按 `channel` 逐点追加，核对 `unit="uM"`、`replace_full_series=false`、`cyt` 缺省及 `null` 的断线处理。检查 `cal_channel` 不匹配提示和 `cal_unit` 是否记录。
+9. 一路停启或切换查看时，另一路的滑窗与基线应保持连续。用同一段原始帧及相同的 `t_host_ms` 对比丢帧、削顶、空值、基线、AUC 和 TOI。若迁移到每档 50 帧，先同步下行命令、解析器、聚合器、波长与增益配置，再进行双通道真机验收。
 
 第 1~5 条有一条不过，先别往下接，把它查清楚 —— 后面出的数都建立在它上面。
