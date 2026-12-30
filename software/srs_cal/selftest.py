@@ -21,6 +21,7 @@
   17–21 派生量、基线、在线监测与多通道处理
   22–23 独立解码与安卓打包
   24–36 协议、采集与回放、双通道波形、硬件增益补偿与削顶判定
+  37 双探测器波形窗口的分通道自动调光
 
 ⚠️ 本自检证明的是【代码链路自洽】，不证明【模型对真实头部成立】。
    真实头部为分层结构，本包全部基于均匀半无限假设。
@@ -3525,7 +3526,9 @@ def t30_command_slots():
             bad.append(value)
     _check("30 拒绝越界帧数和小数", len(bad) == 4)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    viewer = DualRawViewer()
+    settings = Mock()
+    settings.value.return_value = False
+    viewer = DualRawViewer(settings=settings)
     try:
         _check("30 波形窗口未连接时禁用下发，默认光强 50、每档 50 帧",
                not viewer.spn_frames.isEnabled() and viewer.spn_frames.value() == 50
@@ -4275,6 +4278,339 @@ def t36_online_mean_clipping():
         strict.close()
 
 
+def t37_auto_brightness():
+    """用真实拆帧器、虚拟时钟和内存串口验证调光闭环。"""
+    import time
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from PyQt5 import QtCore, QtWidgets
+    from srs_cal.auto_brightness import AutoBrightness
+    from srs_cal.dual_raw_view import DualRawViewer
+    from srs_cal.protocol import (ADC_FULL_SCALE, FrameStream, STATUS_WAITING, WAVELENGTHS_NM,
+                                  WIRE_GROUPED, build_cmd, build_grouped_frame)
+
+    print("\n[37] 双探测器波形窗口自动调光")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    stream = FrameStream(wire_format=WIRE_GROUPED)
+    for ch in (1, 2):
+        stream.set_slot_frames(ch, 50)
+
+    def trial(peak, *, gear=125, limit=250, with_spikes=False):
+        # 写完后从完整首暗档开始。按收到下一轮 670 nm 首帧的时刻计完成轮数。
+        ctrl = AutoBrightness(1, max_gear=limit, slot_frames=50)
+        ctrl.on_written(gear, 0.0)
+        src = FrameStream(wire_format=WIRE_GROUPED)
+        src.set_slot_frames(1, 50)
+        for i in range(5):
+            for j, wl in enumerate((0, *WAVELENGTHS_NM)):
+                adc = round(ADC_FULL_SCALE * peak) if wl else 1000
+                if wl and with_spikes:
+                    # 每组远端一帧触顶，其余九帧稍低，十帧均值保持目标值。
+                    other = round((10 * adc - ADC_FULL_SCALE) / 9)
+                    block = (build_grouped_frame(wl, ADC_FULL_SCALE, adc, 1)
+                             + build_grouped_frame(wl, other, adc, 1) * 9) * 5
+                else:
+                    block = build_grouped_frame(wl, adc, adc, 1) * 50
+                event = ctrl.feed(src.feed(block, t_host=(6 * i + j + 1) / 10))
+                if event:
+                    return i, event
+        raise AssertionError("自动调光未返回决策")
+
+    rounds, event = trial(.87)
+    _check("37 偏亮一轮试降档", rounds == 1 and event.next_gear == 62)
+    rounds, event = trial(.50)
+    _check("37 偏暗两轮试升档", rounds == 2 and event.next_gear == 188)
+    rounds, event = trial(.8)
+    _check("37 命中目标仍需三轮锁定", rounds == 3 and event.action == "locked")
+    rounds, event = trial(.80, with_spikes=True)
+    _check("37 逐帧触顶不独立降档，10 帧均值 80% 可锁定",
+           rounds == 3 and event.action == "locked" and "10 帧均值最高 80.0%" in event.reason)
+    rounds, event = trial(.50, with_spikes=True)
+    _check("37 升档和余量也按组均值判断", rounds == 2 and event.next_gear == 188)
+    rounds, event = trial(.50, gear=50, limit=50)
+    _check("37 达到上限仍需三轮确认", rounds == 3 and event.action == "limited")
+    rounds, event = trial(.001)
+    _check("37 弱光不提前升档", rounds == 3 and event.next_gear == 188)
+
+    ctrl = AutoBrightness(1, max_gear=250, slot_frames=50)
+    ctrl.on_written(125, 1.0)
+    src = FrameStream(wire_format=WIRE_GROUPED)
+    src.set_slot_frames(1, 50)
+    clipped = build_grouped_frame(0, ADC_FULL_SCALE, 0, 1)
+    waiting = build_grouped_frame(0, ADC_FULL_SCALE, 0, 1, status=STATUS_WAITING)
+    lights = b"".join(build_grouped_frame(w, 30000, 30000, 1) * 50 for w in WAVELENGTHS_NM)
+    dark = build_grouped_frame(0, 1000, 1000, 1)
+    _check("37 写入前旧帧、首个残暗档、其他组亮灯时的等待帧不触发降档",
+           ctrl.feed(src.feed(clipped * 40, t_host=.9)) is None
+           and ctrl.feed(src.feed(clipped * 10 + lights, t_host=1.5)) is None
+           and ctrl.feed(src.feed(dark * 50 + waiting * 50, t_host=1.7)) is None)
+    negative = build_grouped_frame(670, -ADC_FULL_SCALE - 1, 0, 1)
+    _check("37 同一组跨批次，前 9 帧触底不提前降档",
+           ctrl.feed(src.feed(negative * 9, t_host=1.8)) is None)
+    event = ctrl.feed(src.feed(negative, t_host=1.82))
+    _check("37 第 10 帧到达后按负均值幅度降档", event is not None and event.next_gear == 62
+           and "670 nm/4 cm" in event.reason and "10 帧均值超限" in event.reason)
+
+    def startup(*blocks):
+        # 每个块独立拆包，覆盖第 50 帧和多出的帧跨批次到达。
+        control = AutoBrightness(1, max_gear=250, slot_frames=50)
+        control.on_written(125, 0.)
+        source = FrameStream(wire_format=WIRE_GROUPED)
+        source.set_slot_frames(1, 50)
+        for i, block in enumerate(blocks, 1):
+            result = control.feed(source.feed(block, t_host=i * .1))
+            if result:
+                return i, result
+        return len(blocks), None
+
+    bright = build_grouped_frame(670, 30000, 30000, 1)
+    over = build_grouped_frame(670, ADC_FULL_SCALE, 1000, 1)
+    _, event = startup(clipped + dark * 49, over * 5 + negative * 5)
+    _check("37 暗档孤立触顶和亮档正负互抵均不触发降档", event is None)
+    near_high = build_grouped_frame(670, 1000, round(ADC_FULL_SCALE * .92), 1)
+    step, event = startup(dark * 50, bright * 10 + near_high * 9, near_high)
+    _check("37 同档第二组近端均值达到 92% 时降档",
+           step == 3 and event is not None and event.next_gear == 62 and "670 nm/3 cm" in event.reason)
+    step, event = startup(clipped * 50, dark * 50, lights, dark * 50, over * 10)
+    _check("37 超长首暗档整段丢弃，下一轮 CH1 仍可削顶降档",
+           step == 5 and event is not None and event.next_gear == 62 and "670 nm" in event.reason)
+    step, event = startup(dark * 20 + clipped * 10 + dark * 20, waiting * 50, bright)
+    _check("37 正常首暗档过曝仍降档，等待帧不计入档长",
+           step == 3 and event is not None and event.next_gear == 62 and "全灭档" in event.reason)
+    step, event = startup(dark * 50, bright * 50, bright, dark * 50, over * 10)
+    _check("37 首个亮档多一帧也能重新对齐", step == 5 and event is not None and event.next_gear == 62)
+    step, event = startup(dark * 51, lights, dark * 51)
+    _check("37 连续超长不反复重试，提示异常档和帧数",
+           step == 3 and event is not None and event.action == "failed"
+           and "全灭档" in event.reason and "51 帧" in event.reason and "50 帧" in event.reason)
+    _, event = startup(dark * 50, bright * 50, build_grouped_frame(770, 30000, 30000, 1) * 51)
+    _check("37 已同步后超长仍报错", event is not None and event.action == "failed" and "770 nm" in event.reason)
+    _, event = startup(dark * 50, bright * 49, build_grouped_frame(770, 30000, 30000, 1))
+    _check("37 亮档缺帧仍报错", event is not None and event.action == "failed" and "缺帧" in event.reason)
+
+    def samples(ch, net, *, dark=1000, far_dark=None, rounds=6):
+        for _ in range(rounds):
+            for wl in (0, *WAVELENGTHS_NM):
+                adc = min(ADC_FULL_SCALE, dark + (net if wl else 0))
+                far = far_dark if not wl and far_dark is not None else adc
+                raw = build_grouped_frame(wl, far, adc, ch)
+                clock.perf_counter.return_value += 0.1
+                viewer.on_frames(stream.feed(raw * 50, t_host=clock.perf_counter()))
+
+    def last():
+        return worker.send.call_args[0][0]
+
+    # 每次用独立的 QSettings 实例重开同一临时配置，不读写用户的偏好。
+    config_dir = TemporaryDirectory()
+
+    def make_viewer():
+        path = str(Path(config_dir.name) / "viewer.ini")
+        return DualRawViewer(settings=QtCore.QSettings(path, QtCore.QSettings.IniFormat))
+
+    viewer = make_viewer()
+    try:
+        with patch("srs_cal.dual_raw_view.SerialWorker") as factory, \
+                patch("srs_cal.dual_raw_view.time", wraps=time) as clock:
+            clock.perf_counter.return_value = 100.0
+            _check("37 首次默认手动，工具栏不再提供单独的自动调光按钮",
+                   not viewer.chk_auto_start.isChecked() and viewer.spn_auto_max.value() == 250
+                   and "首档 125" in viewer.auto_status.text()
+                   and all(b.text() != "自动调光" for b in viewer.findChildren(QtWidgets.QPushButton)))
+            viewer.chk_auto_start.click()
+            viewer.close()
+            viewer = make_viewer()
+            _check("37 重开窗口恢复勾选，不主动连接", viewer.chk_auto_start.isChecked() and not factory.called)
+            viewer.port.setCurrentText("TEST")
+            viewer.channel.setCurrentIndex(1)
+            viewer.link.click()
+            worker = factory.return_value
+            viewer.channel.setCurrentIndex(0)
+            _check("37 等待连接时不发指令", not worker.send.called and not viewer.chk_auto_start.isEnabled())
+            viewer.serial_status("已连接 TEST")
+            viewer.serial_status("已连接 TEST")
+            starts = [call.args[0] for call in worker.send.call_args_list]
+            _check("37 连接成功仅启动 CH1、CH2 各一次，与选中的通道无关",
+                   starts == [build_cmd(True, 125, ch, 50) for ch in (1, 2)]
+                   and "CH2 调光中" in viewer.auto_status.text())
+            samples(2, 0, dark=ADC_FULL_SCALE, rounds=2)
+            _check("37 指令尚未写出时忽略旧数据", worker.send.call_count == 2)
+            viewer.channel.setCurrentIndex(1)
+            _check("37 调光计时包含等待写入", viewer.auto_elapsed.text() == "调光耗时 1.2 s")
+            viewer.channel.setCurrentIndex(0)
+            viewer._on_command_written(starts[0])
+            viewer.btn_bright.click()
+            _check("37 手动接管 CH1 不停灯，CH2 仍在调光",
+                   worker.send.call_count == 3 and last() == build_cmd(True, 125, 1, 50)
+                   and 1 not in viewer._auto and "CH2 调光中" in viewer.auto_status.text())
+            viewer._on_command_written(last())
+            viewer._on_command_written(starts[1])
+            samples(2, 6000)
+            _check("37 后台通道 2 持续偏弱时升档，不改当前通道 1",
+                   worker.send.call_count == 4 and last() == build_cmd(True, 188, 2, 50)
+                   and viewer.spn_bright.value() == 125)
+            viewer._on_command_written(last())
+            samples(2, round(ADC_FULL_SCALE * 0.8) - 1000)
+            # 直接驱动单路控制器，分别验证调档、计时和异常处理。
+            viewer._start_auto(1, 50)
+            viewer._on_command_written(last())
+            viewer.channel.setCurrentIndex(1)
+            _check("37 通道 2 连续达标后锁定，切换查看不发指令",
+                   worker.send.call_count == 5 and viewer.spn_bright.value() == 188
+                   and "锁定" in viewer.auto_status.text() and "10 帧均值最高 80.0%" in viewer.auto_status.text())
+            locked_time = viewer.auto_elapsed.text()
+            samples(1, ADC_FULL_SCALE)
+            _check("37 调光锁定后耗时冻结", locked_time == viewer.auto_elapsed.text()
+                   and locked_time != "调光耗时 —")
+            _check("37 通道 1 削顶降档不影响通道 2",
+                   worker.send.call_count == 6 and last() == build_cmd(True, 62, 1, 50)
+                   and viewer.spn_bright.value() == 188)
+            viewer._on_command_written(last())
+            samples(1, 0, dark=ADC_FULL_SCALE)
+            viewer.channel.setCurrentIndex(0)
+            _check("37 切回通道 1 显示累计耗时，换档未清零", viewer.auto_elapsed.text() == "调光耗时 7.2 s")
+            _check("37 亮档和全灭档连续削顶，继续二分降档",
+                   worker.send.call_count == 7 and last() == build_cmd(True, 31, 1, 50)
+                   and 1 in viewer._auto and "全灭档" in viewer.auto_status.text())
+            viewer._on_command_written(last())
+            samples(1, round(ADC_FULL_SCALE * .8) - 1000)
+            _check("37 暗档恢复后重新确认并锁定",
+                   worker.send.call_count == 7 and "已锁定 31 档" in viewer.auto_status.text()
+                   and "80.0%" in viewer.auto_status.text())
+            viewer.spn_auto_max.setValue(15)
+            viewer._start_auto(1, 50)
+            _check("37 再次自动调光从零计时", viewer.auto_elapsed.text() == "调光耗时 0.0 s")
+            start = last()
+            viewer._on_command_written(start)
+            clock.perf_counter.return_value += .4
+            viewer._check_auto()
+            _check("37 两次调档之间实时更新耗时", viewer.auto_elapsed.text() == "调光耗时 0.4 s")
+            viewer.btn_bright.click()
+            samples(1, 6000)
+            viewer._check_auto()
+            _check("37 手动接管保留调光耗时", viewer.auto_elapsed.text() == "调光耗时 0.4 s")
+            _check("37 起步遵守上限，手动接管后不再自动换档",
+                   start == build_cmd(True, 8, 1, 50) and worker.send.call_count == 9
+                   and last() == start and 1 not in viewer._auto)
+            viewer.btn_stop.click()
+            _check("37 手动停止通道仍发停止指令",
+                   worker.send.call_count == 10 and last() == build_cmd(False, 0, 1, 50))
+            viewer._on_command_written(last())
+
+            def measure_peak(fraction):
+                viewer._on_command_written(last())
+                samples(1, round(ADC_FULL_SCALE * fraction) - 1000)
+
+            viewer.spn_auto_max.setValue(250)
+            viewer._start_auto(1, 50)
+            measure_peak(.501)
+            _check("37 125 档偏暗时取 126～250 中点 188",
+                   last() == build_cmd(True, 188, 1, 50))
+            measure_peak(.87)
+            _check("37 峰值过高时取 126～187 中点 156",
+                   last() == build_cmd(True, 156, 1, 50))
+            measure_peak(.80)
+            _check("37 回调后复测 80% 锁定",
+                   "已锁定" in viewer.auto_status.text() and "80.0%" in viewer.auto_status.text())
+
+            viewer.spn_auto_max.setValue(50)
+            viewer._start_auto(1, 50)
+            tried = []
+            for peak in (.3, .38, .43, .46, .48, .501):
+                tried.append(last()[5])
+                measure_peak(peak)
+            _check("37 上限 50 时二分到最后一档，区分试调次数和确认轮数",
+                   tried == [25, 38, 44, 47, 49, 50] and last() == build_cmd(True, 50, 1, 50)
+                   and "未进入目标区间" in viewer.auto_status.text() and "50.1%" in viewer.auto_status.text()
+                   and "试调 6 次" in viewer.auto_status.text() and "3 轮通过" in viewer.auto_status.text())
+            viewer.spn_auto_max.setValue(21)
+            viewer._start_auto(1, 50)
+            for peak in (.35, .50, .60):  # 11 → 16 → 19 → 20
+                measure_peak(peak)
+            measure_peak(.70)
+            measure_peak(1.0)
+            _check("37 相邻档削顶时回退到已测合格的低档",
+                   last() == build_cmd(True, 20, 1, 50))
+            n = worker.send.call_count
+            measure_peak(.70)
+            _check("37 离散档位无法命中时在复测后保留低档，不来回调光",
+                   worker.send.call_count == n and "保留 20 档" in viewer.auto_status.text())
+            viewer.spn_auto_max.setValue(50)
+            viewer._start_auto(1, 50)
+            measure_peak(.62)
+            n = worker.send.call_count
+            measure_peak(.62)
+            _check("37 升档无响应只退出调光",
+                   worker.send.call_count == n and "未增加" in viewer.auto_status.text()
+                   and 1 not in viewer._auto)
+
+            viewer._start_auto(1, 50)
+            n = worker.send.call_count
+            clock.perf_counter.return_value += 2.1
+            viewer._check_auto()
+            _check("37 写入超时只退出本路调光",
+                   worker.send.call_count == n and "写入超时" in viewer.auto_status.text()
+                   and 1 not in viewer._auto and 1 not in viewer._auto_pending)
+            viewer._on_command_written(last())
+            samples(1, ADC_FULL_SCALE)
+            _check("37 迟到的写完回调不会重启调光",
+                   worker.send.call_count == n and 1 in viewer._last_write
+                   and 1 not in viewer._auto)
+            viewer._start_auto(1, 50)
+            viewer._on_command_written(last())
+            n = worker.send.call_count
+            clock.perf_counter.return_value += 1.1
+            viewer._check_auto()
+            _check("37 通道超时只退出调光",
+                   worker.send.call_count == n and "通道超时" in viewer.auto_status.text()
+                   and 1 not in viewer._auto)
+
+            viewer.channel.setCurrentIndex(1)
+            viewer.spn_auto_max.setValue(3)
+            viewer._start_auto(2, 50)
+            viewer._on_command_written(last())
+            samples(2, 6000, far_dark=round(ADC_FULL_SCALE * .95))
+            _check("37 仅通道 2 全灭档 4 cm 超限也先降档",
+                   last() == build_cmd(True, 1, 2, 50) and "全灭档 4 cm" in viewer.auto_status.text())
+            viewer._on_command_written(last())
+            n = worker.send.call_count
+            samples(2, 6000, far_dark=ADC_FULL_SCALE)
+            samples(2, 23456, rounds=1)
+            _check("37 最低档仍超限时提示排查，不再调档或停灯，波形继续更新",
+                   worker.send.call_count == n and "下限" in viewer.auto_status.text()
+                   and "全灭档 4 cm" in viewer.auto_status.text() and 2 not in viewer._auto
+                   and viewer.buffers[2].rows[-1][2] == 24456)
+
+            # 重新连接时沿用两路各自的上限，当前查看通道不影响启动范围。
+            viewer.link.click()
+            stops = [call.args[0] for call in worker.send.call_args_list[n:]]
+            _check("37 断开时分别请求两路停灯",
+                   len(stops) == 2 and set(stops) == {build_cmd(False, 0, ch, 50) for ch in (1, 2)})
+            for cmd in stops:
+                viewer._on_command_written(cmd)
+            viewer.finished()
+            worker.send.reset_mock()
+            _check("37 断开后保留全局勾选并复位计时",
+                   viewer.chk_auto_start.isChecked() and viewer.chk_auto_start.isEnabled()
+                   and viewer.auto_elapsed.text() == "调光耗时 —")
+            viewer.channel.setCurrentIndex(2)
+            viewer.link.click()
+            viewer.serial_status("已连接 TEST")
+            _check("37 重连时只调光 CH1、CH2，按各自上限起步",
+                   [call.args[0] for call in worker.send.call_args_list]
+                   == [build_cmd(True, 25, 1, 50), build_cmd(True, 2, 2, 50)]
+                   and viewer.auto_elapsed.text() == "调光耗时 —")
+            viewer.finished()
+            viewer.chk_auto_start.click()
+            viewer.close()
+            viewer = make_viewer()
+            _check("37 取消勾选后重开也能恢复", not viewer.chk_auto_start.isChecked())
+    finally:
+        viewer.worker = None
+        viewer.close()
+        config_dir.cleanup()
+
+
 def main() -> int:
     import os
 
@@ -4301,7 +4637,8 @@ def main() -> int:
                t23_android_bundle, t24_paired_protocol, t25_filter_view,
                t26_joint_cycles, t27_serial_contract, t28_grouped_protocol, t29_grouped_waiting,
                t30_command_slots, t31_calibration_replay, t32_brightness_enter, t33_dual_means,
-               t34_acquire_slots, t35_online_slots, t36_online_mean_clipping):
+               t34_acquire_slots, t35_online_slots, t36_online_mean_clipping,
+               t37_auto_brightness):
         fn()
     n_ok = sum(1 for _, ok in _RESULTS if ok)
     print("\n" + "=" * 72)

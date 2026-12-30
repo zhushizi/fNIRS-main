@@ -7,7 +7,10 @@ python -m srs_cal.dual_raw_view [--archive 文件.srsraw]。
 启用滤波后按接收顺序单向处理，跨全灭、等待、波长和扫描周期保留状态。
 可在当前滤波器后串联一级独立带通，原始模式下也可单独启用该带通。
 可按档内帧号每 10 帧分组显示均值。右侧频谱始终使用分组前的连续数据。
-连接成功后只启动点击连接时选中的通道，光强 50、每档 50 帧。切换通道不发指令。
+“启动自动调节光强”首次默认关闭，程序重启后沿用上次选择。
+未勾选时，连接成功只启动选中的通道，光强 50、每档 50 帧。
+勾选后，每次连接成功都启动 CH1 和 CH2，分别调光。默认在 1～250 档内二分，首试 125 档。
+自动调光未通过时保留采集并提示原因。切换查看不发指令，暂停仅冻结显示。
 光强框回车、启动和应用帧数均发送所选通道的光强与档长。
 """
 
@@ -29,6 +32,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from srs_cal.serial_io import BAUDRATES, DEFAULT_PORT, DEFAULT_SLOT_FRAMES  # noqa: E402
+from srs_cal.auto_brightness import AutoBrightness, Criteria, middle_gear
 from srs_cal.workers import SerialWorker
 from srs_cal.archive import DEFAULT_DIR, archive_sample_rate, read_header, read_records
 from srs_cal.filter_view import FILTERS
@@ -40,6 +44,13 @@ from srs_cal.protocol import (
 )
 
 HISTORY = 3000
+AUTO_MAX_GEAR = 250  # 仅用于用户主动启用的自动调光。手动连接仍按 BRIGHTNESS_DEFAULT。
+AUTO_START_KEY = "auto_start"
+AUTO_CRITERIA = Criteria()
+MEAN_FRAMES = 10
+AUTO_GOAL = (f"亮档 {MEAN_FRAMES} 帧均值目标 {AUTO_CRITERIA.peak_target:.0%}"
+             f" ± {AUTO_CRITERIA.peak_tolerance * 100:g} 个百分点")
+WRITE_TIMEOUT_S = 2.0
 COLORS = dict(zip(WAVELENGTHS, ("#ce3435", "#d57400", "#00855a", "#1464af", "#8441b7")))
 COLORS[0.] = "#5c6877"
 COLORS[None] = "#96733f"
@@ -48,7 +59,6 @@ LABELS.update({0.: "全灭", None: "本组等待"})
 RAW_COLOR = "#173e58"
 FILTERED_COLOR = "#c05219"
 MAINS_HZ = 50.0
-MEAN_FRAMES = 10
 
 
 def _capture_rate(capture, stream):
@@ -353,8 +363,9 @@ class DetectorPlot(QtWidgets.QWidget):
 class DualRawViewer(QtWidgets.QWidget):
     """上下两图共用横轴、串口和滤波设置，纵轴独立缩放。"""
 
-    def __init__(self):
+    def __init__(self, *, settings: QtCore.QSettings | None = None):
         super().__init__()
+        self._settings = settings if settings is not None else QtCore.QSettings("fNIRS", "dual_raw_view")
         self.setWindowTitle("fNIRS 双探测器原始波形")
         area = QtWidgets.QApplication.primaryScreen().availableGeometry()
         self.resize(min(1200, area.width() - 32), min(860, area.height() - 60))
@@ -365,6 +376,15 @@ class DualRawViewer(QtWidgets.QWidget):
         self._requested_frames = {}
         self._last_command = {}
         self._last_write = {}
+        self._auto: dict[int, AutoBrightness] = {}
+        self._auto_pending: dict[int, float] = {}  # 排队时刻，写完后才允许送入数据
+        self._auto_owned = set()  # 自动启动、尚未手动接管的通道，断开连接时统一停灯
+        self._auto_note = {}
+        self._auto_times: dict[int, tuple[float, float | None]] = {}  # 每路本次调光的起止时刻
+        self._auto_max = {ch: AUTO_MAX_GEAR for ch in CHANNELS_ALL}
+        self._disconnect_timer = QtCore.QTimer(self)
+        self._disconnect_timer.setSingleShot(True)
+        self._disconnect_timer.timeout.connect(self._finish_disconnect)
         self.sos = None
         self.filter_error = ""
         self.buffers = self._empty_buffers()
@@ -375,6 +395,7 @@ class DualRawViewer(QtWidgets.QWidget):
         self._build()
         self.refresh_ports()
         self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self._check_auto)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(80)
         self.refresh()
@@ -409,11 +430,25 @@ class DualRawViewer(QtWidgets.QWidget):
         self.scan = QtWidgets.QPushButton("刷新")
         self.scan.clicked.connect(self.refresh_ports)
         self.link = QtWidgets.QPushButton("连接")
-        self.link.setToolTip(f"连接成功后自动启动所选通道一次，光强 {BRIGHTNESS_DEFAULT}，"
-                             f"每档 {DEFAULT_SLOT_FRAMES} 帧。切换通道不发指令。")
+        self.link.setToolTip(f"默认启动所选通道，光强 {BRIGHTNESS_DEFAULT}，每档 {DEFAULT_SLOT_FRAMES} 帧。\n"
+                             "勾选“启动自动调节光强”后，连接时启动 CH1 和 CH2 并分别调光。")
         self.link.clicked.connect(self.toggle_serial)
         self.open_file = QtWidgets.QPushButton("打开归档")
         self.open_file.clicked.connect(self.choose_file)
+        self.chk_auto_start = QtWidgets.QCheckBox("启动自动调节光强")
+        self.chk_auto_start.setToolTip(
+            "记住此选项。勾选后，每次连接都启动 CH1 和 CH2，按各自的上限独立调光。\n"
+            f"{AUTO_GOAL}。按五个波长、两个距离中最大的组均值幅度调光。\n"
+            f"亮档或全灭档均值达到满量程的 {AUTO_CRITERIA.peak_limit:.0%} 即降档，单帧削顶只提示。\n"
+            "暂停显示仍会调光，手动调光可接管当前通道。")
+        self.chk_auto_start.setChecked(self._settings.value(AUTO_START_KEY, False, type=bool))
+        self.chk_auto_start.toggled.connect(self._save_auto_start)
+        self.spn_auto_max = QtWidgets.QSpinBox()
+        self.spn_auto_max.setRange(1, BRIGHTNESS_MAX)
+        self.spn_auto_max.setSuffix(" 档")
+        self.spn_auto_max.setToolTip("当前通道下次连接时的调光上限。请按设备实测允许范围设置，"
+                                     "默认上限不代表安全光强。")
+        self.spn_auto_max.valueChanged.connect(self._set_auto_limit)
         self.pause = QtWidgets.QPushButton("暂停")
         self.pause.setCheckable(True)
         self.pause.toggled.connect(self.freeze)
@@ -423,7 +458,8 @@ class DualRawViewer(QtWidgets.QWidget):
         reset = QtWidgets.QPushButton("恢复缩放")
         reset.clicked.connect(self.reset_views)
         for control in (self.port, self.scan, QtWidgets.QLabel("波特率"), self.baud,
-                        self.link, self.open_file):
+                        self.link, self.open_file, self.chk_auto_start,
+                        QtWidgets.QLabel("调光上限"), self.spn_auto_max):
             row.addWidget(control)
         row.addStretch()
         for control in (self.channel, self.pause, reset):
@@ -438,7 +474,7 @@ class DualRawViewer(QtWidgets.QWidget):
         self.mean_toggle.setToolTip(
             "每档从第 1 帧开始，每满 10 帧显示一个均值，尾数不跨档。\n"
             "全灭、等待、各波长及两路探测器独立分组。启用因果滤波时先滤波再平均。\n"
-            "只改变左侧波形。频谱、原始削顶统计和设备设置保持不变。")
+            "只改变左侧波形。自动调光始终按 10 帧均值判断，频谱和原始削顶统计保持不变。")
         self.mean_toggle.toggled.connect(self.mark_dirty)
         self.mode = QtWidgets.QComboBox()
         self.mode.addItem("原始", "none")
@@ -496,9 +532,17 @@ class DualRawViewer(QtWidgets.QWidget):
         self.btn_stop = QtWidgets.QPushButton("停止通道")
         self.btn_stop.setToolTip("停止当前通道，保持串口连接。")
         self.btn_stop.clicked.connect(lambda: self._send_settings(False))
+        self.auto_elapsed = QtWidgets.QLabel()
+        self.auto_elapsed.setStyleSheet("color: #466070")
+        self.auto_elapsed.setMinimumWidth(self.auto_elapsed.fontMetrics().horizontalAdvance("调光耗时 000.0 s"))
+        self.auto_elapsed.setToolTip("当前通道从启动自动调光到锁定或退出的总用时，包含等待写入和换档。")
+        self.auto_status = QtWidgets.QLabel()
+        self.auto_status.setTextFormat(QtCore.Qt.PlainText)
+        self.auto_status.setWordWrap(True)
+        self.auto_status.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self.channel.currentIndexChanged.connect(self._show_gear)
-        self._show_gear()
         self._enable_brightness(False)
+        self._show_gear()
         controls = toolbar("光强")
         for widget in (self.spn_bright, QtWidgets.QLabel("每档"), self.spn_frames, self.duration):
             controls.addWidget(widget)
@@ -506,6 +550,11 @@ class DualRawViewer(QtWidgets.QWidget):
         for widget in (self.btn_bright, self.btn_frames, self.btn_stop):
             controls.addWidget(widget)
         layout.addLayout(controls)
+        auto = toolbar("自动")
+        auto.addWidget(self.auto_elapsed)
+        auto.addSpacing(5)
+        auto.addWidget(self.auto_status, 1)
+        layout.addLayout(auto)
         layout.addLayout(options)
         self.info = QtWidgets.QLabel()
         self.info.setTextFormat(QtCore.Qt.PlainText)
@@ -612,24 +661,129 @@ class DualRawViewer(QtWidgets.QWidget):
         self.duration.setText(f"{1000 * count / self.sample_rate_hz:g} ms / 档")
 
     def _enable_brightness(self, enabled):
+        self._ready = enabled
         for widget in (self.spn_bright, self.spn_frames, self.btn_bright, self.btn_frames, self.btn_stop):
             widget.setEnabled(enabled)
+        self._show_auto()
 
     def _show_gear(self):
         ch = self.channel.currentData()
         self.spn_bright.setValue(self._requested_gear.get(ch, BRIGHTNESS_DEFAULT))
         self.spn_frames.setValue(self._requested_frames.get(ch, DEFAULT_SLOT_FRAMES))
+        with QtCore.QSignalBlocker(self.spn_auto_max):
+            self.spn_auto_max.setValue(self._auto_max[ch])
+        self._show_auto()
+
+    def _save_auto_start(self, checked):
+        self._settings.setValue(AUTO_START_KEY, checked)
+        self._settings.sync()
+
+    def _set_auto_limit(self, limit):
+        self._auto_max[self.channel.currentData()] = limit
+        self._show_auto()
+
+    def _show_auto_time(self):
+        times = self._auto_times.get(self.channel.currentData())
+        if times is None:
+            self.auto_elapsed.setText("调光耗时 —")
+            return
+        start, end = times
+        elapsed = (time.perf_counter() if end is None else end) - start
+        self.auto_elapsed.setText(f"调光耗时 {elapsed:.1f} s")
+
+    def _show_auto(self):
+        self._show_auto_time()
+        ch = self.channel.currentData()
+        self.spn_auto_max.setEnabled(ch not in self._auto and self._startup_channel is None)
+        start = middle_gear(1, self._auto_max[ch])
+        message = self._auto_note.get(ch, f"{AUTO_GOAL}　·　二分试调，首档 {start}")
+        others = [f"CH{n}" for n in self._auto if n != ch]
+        if others:
+            message += "　·　" + "、".join(others) + " 调光中"
+        self.auto_status.setText(f"CH{ch}　{message}")
+
+    def _start_auto(self, ch, count):
+        limit = self._auto_max[ch]
+        try:
+            control = AutoBrightness(ch, max_gear=limit, slot_frames=count, criteria=AUTO_CRITERIA)
+        except ValueError as exc:
+            self._auto_note[ch] = f"未启动调光，{exc}"
+            self._show_auto()
+            return
+        self._auto[ch] = control
+        self._auto_times[ch] = (time.perf_counter(), None)
+        self._try_gear(ch, control.start_gear, "开始二分试调")
+
+    def _try_gear(self, ch, gear, reason):
+        self._auto_pending[ch] = time.perf_counter()
+        self._auto_note[ch] = f"{reason}，等待写入 {gear} 档"
+        if ch == self.channel.currentData():
+            self.spn_bright.setValue(gear)
+        self._queue_command(True, ch, gear, self._auto[ch].slot_frames)
+
+    def _finish_auto(self, ch):
+        # 停止本路计时并撤销调光，迟到的写完回调不能重新启动调光。
+        if self._auto.pop(ch, None) is not None:
+            start, _ = self._auto_times[ch]
+            self._auto_times[ch] = (start, time.perf_counter())
+        self._auto_pending.pop(ch, None)
+
+    def _clear_auto(self):
+        self._auto.clear()
+        self._auto_pending.clear()
+        self._auto_times.clear()
+
+    def _exit_auto(self, ch, reason):
+        self._finish_auto(ch)
+        self._auto_note[ch] = f"{reason}　·　调光已退出，未发送停灯指令"
+        self._show_auto()
+
+    def _check_auto(self):
+        now = time.perf_counter()
+        for ch, control in list(self._auto.items()):
+            if ch in self._auto_pending:
+                if now - self._auto_pending[ch] > WRITE_TIMEOUT_S:
+                    self._exit_auto(ch, "调光指令写入超时")
+            elif event := control.check_timeout(now):
+                self._exit_auto(ch, event.reason)
+        if self.channel.currentData() in self._auto:
+            self._show_auto_time()
+
+    def _feed_auto(self, frames):
+        for ch, control in list(self._auto.items()):
+            if ch in self._auto_pending:
+                continue
+            event = control.feed(frames)
+            if event is None:
+                continue
+            if event.action == "adjust":
+                self._try_gear(ch, event.next_gear, event.reason)
+            elif event.action in ("locked", "limited"):
+                self._finish_auto(ch)
+                label = "已锁定" if event.action == "locked" else "保留"
+                warning = "　·　暗电平偏高，请复核" if event.dark_warning else ""
+                self._auto_note[ch] = (f"{label} {event.gear} 档　·　试调 {control.trials} 次　·　"
+                                       f"{event.reason}{warning}")
+                self._show_auto()
+            else:
+                self._exit_auto(ch, event.reason)
 
     def apply_brightness(self):
         self._send_settings(True)
 
     def _send_settings(self, run):
-        self._queue_command(run, self.channel.currentData(), self.spn_bright.value(),
-                            self.spn_frames.value())
+        # 手动指令始终接管当前通道，其余通道继续试调或保持锁定。
+        ch = self.channel.currentData()
+        self._finish_auto(ch)
+        self._auto_owned.discard(ch)
+        self._auto_note.pop(ch, None)
+        self._queue_command(run, ch, self.spn_bright.value(), self.spn_frames.value())
 
     def _queue_command(self, run, ch, gear, count):
-        if self.worker is None or not self.btn_bright.isEnabled() or not self.worker.isRunning():
+        if self.worker is None or not self._ready or not self.worker.isRunning():
             return
+        if run and ch in self._auto:
+            self._auto_owned.add(ch)
         frame = build_cmd(run, gear if run else 0, ch, count)
         self._last_write.pop(ch, None)
         self._last_command[ch] = frame
@@ -638,14 +792,23 @@ class DualRawViewer(QtWidgets.QWidget):
         if self.buffers[ch].slot_frames != count:
             self.buffers[ch].set_slot_frames(count)
         self.worker.send(frame)
+        self._show_auto()
         self.refresh()
 
     def _on_command_written(self, frame):
-        _, _, ch = command_fields(frame)
-        if frame != self._last_command.get(ch):
+        run, gear, ch = command_fields(frame)
+        if frame != self._last_command.get(ch) or ch in self._last_write:
             return  # 同通道又提交了不同的设置，等待最新指令写完。
         self._last_write[ch] = QtCore.QTime.currentTime().toString("HH:mm:ss.zzz")
+        if run and ch in self._auto_pending:
+            self._auto_pending.pop(ch)
+            control = self._auto[ch]
+            control.on_written(gear, time.perf_counter())
+            self._auto_note[ch] = f"第 {control.trials} 次试调　·　正在评估 {gear} 档　·　{AUTO_GOAL}"
+        self._show_auto()
         self.refresh()
+        if self._disconnect_timer.isActive() and not self._stops_pending():
+            self._finish_disconnect()
 
     def refresh_ports(self):
         from serial.tools import list_ports
@@ -659,11 +822,38 @@ class DualRawViewer(QtWidgets.QWidget):
         if not self.port.count() or self.port.findText(previous) >= 0:
             self.port.setCurrentText(previous)
 
+    def _stops_pending(self):
+        return any(ch not in self._last_write and not command_fields(cmd)[0]
+                   for ch, cmd in self._last_command.items())
+
+    def _disconnect(self):
+        if not self.link.isEnabled():
+            return
+        self.link.setEnabled(False)
+        self._startup_channel = None
+        # send 只会排队。对仍由自动模式管理的通道先停灯，等串口写完再退出线程。
+        self._clear_auto()
+        for ch in self._auto_owned:
+            self._auto_note[ch] = "正在断开，已请求停灯"
+            self._queue_command(False, ch, self._requested_gear[ch], self._requested_frames[ch])
+        self._auto_owned.clear()
+        self._enable_brightness(False)
+        if self._stops_pending() and self.worker.isRunning():
+            self.source = "等待停止指令写入串口"
+            self._disconnect_timer.start(int(WRITE_TIMEOUT_S * 1000))
+        else:
+            self._finish_disconnect()
+
+    def _finish_disconnect(self):
+        self._disconnect_timer.stop()
+        if self._stops_pending():
+            self.error = True
+            self.source = "停止指令写入未确认，请检查设备"
+        self.worker.stop()
+
     def toggle_serial(self):
         if self.worker is not None:
-            self._enable_brightness(False)
-            self.link.setEnabled(False)
-            self.worker.stop()
+            self._disconnect()
             return
         port = self.port.currentText().strip()
         try:
@@ -688,6 +878,8 @@ class DualRawViewer(QtWidgets.QWidget):
         self.source = f"正在打开 {port}"
         self.error = False
         self._startup_channel = self.channel.currentData()
+        self.chk_auto_start.setEnabled(False)
+        self._show_auto()
         self.worker.start()
 
     def serial_status(self, message):
@@ -696,16 +888,30 @@ class DualRawViewer(QtWidgets.QWidget):
             ready = message.startswith("已连接") and self.link.isEnabled() and not self.closing
             self._enable_brightness(ready)
             if ready and self._startup_channel is not None:
-                ch = self._startup_channel
-                self._startup_channel = None
-                self._queue_command(True, ch, BRIGHTNESS_DEFAULT, DEFAULT_SLOT_FRAMES)
+                selected = self._startup_channel
+                self._startup_channel = None  # 同一次连接的重复状态通知不再触发启动
+                if self.chk_auto_start.isChecked():
+                    # 只启动前额两路，协议支持的其他通道仍需手动启动。
+                    for ch in (1, 2):
+                        self._start_auto(ch, DEFAULT_SLOT_FRAMES)
+                else:
+                    self._queue_command(True, selected, BRIGHTNESS_DEFAULT, DEFAULT_SLOT_FRAMES)
 
     def failed(self, message):
+        if self._auto_owned or self._stops_pending():
+            message += "，无法确认停灯，请检查设备"
+        self._clear_auto()
+        self._auto_owned.clear()
         self._enable_brightness(False)
         self.error = True
         self.source = message
 
     def finished(self):
+        self._disconnect_timer.stop()
+        self._clear_auto()
+        self._auto_owned.clear()
+        self._auto_note.clear()
+        self.chk_auto_start.setEnabled(True)
         self._enable_brightness(False)
         self._startup_channel = None
         self._requested_gear.clear()
@@ -722,6 +928,9 @@ class DualRawViewer(QtWidgets.QWidget):
             self.close()
 
     def on_frames(self, frames):
+        # 暂停、因果滤波和均值显示不改变调光输入。
+        if self._auto:
+            self._feed_auto(frames)
         feed_pairs(self.buffers, frames)
         if self.frozen is None:
             self.dirty = True
@@ -849,9 +1058,8 @@ class DualRawViewer(QtWidgets.QWidget):
     def closeEvent(self, event):  # noqa: N802
         if self.worker is not None:
             self.closing = True
-            self._enable_brightness(False)
             event.ignore()
-            self.worker.stop()
+            self._disconnect()
             return
         self.timer.stop()
         super().closeEvent(event)
