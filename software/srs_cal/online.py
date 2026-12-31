@@ -16,6 +16,7 @@
 
 界面
     主页    CH1 / CH2 独立读数和控制，共用 TOI 时间轴，分栏显示派生量。
+    勾选启动自动调节光强后，连接时分路试调。试调帧只归档，不进入各路测量窗口。
     调试    按通道查看光强、吸收系数、基线及详细质量信息。
     时间窗可选 1 分钟 / 10 分钟 / 1 小时 / 全程，可打事件标记。
 
@@ -44,8 +45,9 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
-import pyqtgraph as pg
 from PyQt5 import QtCore, QtGui, QtWidgets
+# 同时装有 PySide6 时，让 pyqtgraph 沿用本窗口已经加载的 PyQt5。
+import pyqtgraph as pg
 
 _HERE = Path(__file__).resolve().parent
 CAL_DIR = _HERE / "标定参数"
@@ -61,6 +63,7 @@ from srs_cal.serial_io import (BAUDRATES, BRIGHTNESS_SETTLE_MS,    # noqa: E402
                                DEFAULT_GEAR, DEFAULT_PORT, DEFAULT_SLOT_FRAMES)
 from srs_cal.workers import SerialWorker, SimWorker                # noqa: E402
 from srs_cal.archive import RawArchive                   # noqa: E402
+from srs_cal.auto_brightness import AutoBrightness, AUTO_MAX_GEAR, WRITE_TIMEOUT_S  # noqa: E402
 from srs_cal.robust import (burst_description, burst_method, CYCLE_METHOD,  # noqa: E402
                             MEAN_CLIP_CYCLE_METHOD)
 from fnirs_pipeline.srs import (AUC_REL_DROP, BASELINE_N,  # noqa: E402
@@ -289,6 +292,26 @@ class ChannelCard(QtWidgets.QFrame):
         top.addWidget(self.toggle)
         box.addLayout(top)
 
+        self.auto_row = QtWidgets.QWidget()
+        auto = QtWidgets.QHBoxLayout(self.auto_row)
+        auto.setContentsMargins(0, 0, 0, 0)
+        self.auto_max = QtWidgets.QSpinBox()
+        self.auto_max.setRange(1, BRIGHTNESS_MAX)
+        self.auto_max.setSuffix(" 档")
+        self.auto_max.setToolTip(f"CH{ch} 自动调光上限，按设备实测允许范围设置。手动调光不受此限制。")
+        limit_key = f"auto_max/{ch}"
+        self.auto_max.setValue(parent._settings.value(limit_key, AUTO_MAX_GEAR, type=int))
+        self.auto_max.valueChanged.connect(lambda limit: parent._save_auto(limit_key, limit))
+        self.auto_status = QtWidgets.QLabel("连接后自动调光 · 目标 80% ± 5 个百分点")
+        self.auto_status.setTextFormat(QtCore.Qt.PlainText)
+        self.auto_status.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        auto.addWidget(QtWidgets.QLabel("调光上限"))
+        auto.addWidget(self.auto_max)
+        auto.addWidget(self.auto_status, 1)
+        self.auto_row.setVisible(parent.chk_auto_start.isChecked())
+        parent.chk_auto_start.toggled.connect(self.auto_row.setVisible)
+        box.addWidget(self.auto_row)
+
         values = QtWidgets.QHBoxLayout()
         self.toi = QtWidgets.QLabel("—")
         self.toi.setAlignment(QtCore.Qt.AlignCenter)
@@ -347,6 +370,7 @@ class ChannelCard(QtWidgets.QFrame):
         with QtCore.QSignalBlocker(self.gear), QtCore.QSignalBlocker(self.frames):
             self.gear.setValue(w._gear_by_ch[self.ch])
             self.frames.setValue(w._slot_by_ch[self.ch])
+        self.auto_max.setEnabled(w.worker is None)
         enabled = w.worker is not None and not w._opening and not w.simulate
         for control in (self.gear, self.frames, self.toggle):
             control.setEnabled(enabled)
@@ -426,6 +450,10 @@ class ChannelCard(QtWidgets.QFrame):
                              "回传中断": "未收到新数据，已隐藏旧读数"}.get(status, "等待设备回传"))
             if stale and requested:
                 state = "warning"
+        elif self.ch in w._auto:
+            warnings.append("自动调光中，完成后开始积累平均窗")
+        elif self.ch in w._pending:
+            warnings.append("等待指令写入串口")
         elif res is None:
             cps = w._cycles_per_s(self.ch)
             eta = f" · 约剩 {(need - have) / cps:.0f} 秒" if cps and have < need else ""
@@ -480,12 +508,25 @@ class ChannelCard(QtWidgets.QFrame):
 class OnlineWindow(QtWidgets.QWidget):
     def __init__(self, cal: Calibration | None = None, simulate: bool = False,
                  archive_dir=None, *, extra_calibrations=(),
-                 slot_frames: int = DEFAULT_SLOT_FRAMES, mean_clip: bool = True) -> None:
+                 slot_frames: int = DEFAULT_SLOT_FRAMES, mean_clip: bool = True,
+                 settings: QtCore.QSettings | None = None, fixed_start: bool = False) -> None:
         super().__init__()
         # 连口时使用统一的初始档长。之后光强、档长都按通道独立设置。
         self._default_slot = validate_slot_frames(slot_frames)
         self._slot_by_ch = dict.fromkeys(CHANNELS_ALL, self._default_slot)
         self._opening = False
+        self._settings = settings if settings is not None else QtCore.QSettings("fNIRS", "online")
+        self._initial_auto = not (simulate or fixed_start) and self._settings.value("auto_start", False, type=bool)
+        self._auto_session = False
+        self._auto: dict[int, AutoBrightness] = {}
+        self._auto_started: dict[int, float] = {}
+        # 同路手动接管时可能还有试调指令排队，按写出顺序确认，不能只比较档位。
+        self._pending: dict[int, deque] = {}
+        self._written_gears: dict[int, int] = {}
+        self._stop_timer = QtCore.QTimer(self)
+        self._stop_timer.setSingleShot(True)
+        self._stop_timer.timeout.connect(lambda: self._finish_disconnect("停灯指令写入超时，请检查设备"))
+        self._close_after_stop = False
         if cal is None:
             cal = Calibration.hardware_only(1)
             extra_calibrations = (Calibration.hardware_only(2), *extra_calibrations)
@@ -536,6 +577,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self._event_lines: list = []
         self._build()
         self._timer = QtCore.QTimer(self)
+        self._timer.timeout.connect(self._check_auto)
         self._timer.timeout.connect(self._refresh)
         self._timer.start(int(1000 / REFRESH_HZ))
         self._rate = QtCore.QTimer(self)
@@ -714,7 +756,16 @@ class OnlineWindow(QtWidgets.QWidget):
         self.spn_avg.setRange(1, 300); self.spn_avg.setValue(DEFAULT_AVG)
         self.spn_avg.setSuffix(" 周期/点")
         self.btn_conn.setToolTip(
-            f"连接成功后仅启动所选通道，光强 {DEFAULT_GEAR}、每档 {self._default_slot} 帧。")
+            f"默认只启动所选通道，光强 {DEFAULT_GEAR}、每档 {self._default_slot} 帧。\n"
+            "启用自动调光后，连接时分别启动 CH1、CH2 并独立调光。")
+        self.chk_auto_start = QtWidgets.QCheckBox("启动自动调节光强")
+        self.chk_auto_start.setToolTip(
+            "记住开关及两路上限。每次串口连接成功时分别调节 CH1 和 CH2。\n"
+            "五个波长、两个距离各取 10 帧均值，亮档最高幅度目标为 75%～85%。\n"
+            "亮档或全灭档均值达到 90% 时降档。试调帧仅归档，手动设置可接管本路。")
+        self.chk_auto_start.setChecked(self._initial_auto)
+        self.chk_auto_start.setEnabled(not self.simulate)
+        self.chk_auto_start.toggled.connect(lambda on: self._save_auto("auto_start", on))
         self.spn_bright = QtWidgets.QSpinBox()
         self.spn_bright.setRange(BRIGHTNESS_MIN, BRIGHTNESS_MAX)
         self.spn_bright.setValue(BRIGHTNESS_DEFAULT)
@@ -750,7 +801,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.cmb_chan.setCurrentIndex(self.cmb_chan.findData(self._view_ch))
         self.cmb_chan.setToolTip("\n".join((
             "选择 TOI 基线、警戒线及调试页的参考通道，不改变主页两张卡片。",
-            "切换时不发指令。连接成功时仅向所选通道发送启动指令。",
+            "切换时不发指令。未启用自动调光时，连接成功后只启动所选通道。",
             f"各组档内采样率为 {SAMPLE_RATE_HZ:g} Hz。灭灯时各组独立回传、分别扣暗。",
             "光强和每档帧数按通道独立设置。",
             "标定只适用于对应探头。单独使用未标注通道的旧文件时沿用共用模式。")))
@@ -795,7 +846,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.btn_reset.clicked.connect(lambda: self._reset())
         for w in (QtWidgets.QLabel("串口"), self.cmb_port,
                   QtWidgets.QLabel("波特率"), self.cmb_baud,
-                  self.btn_refresh, self.btn_conn):
+                  self.btn_refresh, self.btn_conn, self.chk_auto_start):
             bar.addWidget(w)
         bar.addSpacing(10)
         # 原始归档：**默认开启**。连续监护设备出了异常必须能回看，
@@ -813,11 +864,13 @@ class OnlineWindow(QtWidgets.QWidget):
         bar.addWidget(self.lbl_rec, 1)
         self.lbl_tx = QtWidgets.QLabel()
         self.lbl_tx.setToolTip("仅表示串口驱动已写入完整指令。下位机不回读光强，请核对实际回传。")
-        bar.addWidget(self.lbl_tx)
-        bar.addSpacing(10)
         self.lbl_link = QtWidgets.QLabel("未连接")
         self.lbl_link.setStyleSheet("color:#888")
-        bar.addWidget(self.lbl_link)
+        link_status = QtWidgets.QVBoxLayout()
+        link_status.setSpacing(1)
+        link_status.addWidget(self.lbl_tx)
+        link_status.addWidget(self.lbl_link)
+        bar.addLayout(link_status)
         root.addLayout(bar)
         self.tabs = QtWidgets.QTabWidget()
         main, detail = QtWidgets.QWidget(), QtWidgets.QWidget()
@@ -1309,30 +1362,137 @@ class OnlineWindow(QtWidgets.QWidget):
         g, ch = self.spn_bright.value(), self.channel()
         self._send_cmd(build_brightness(g, ch, self.spn_slot_frames.value()))
 
+    def _save_auto(self, key, value):
+        self._settings.setValue(key, value)
+        self._settings.sync()
+
+    def _prepare_auto(self):
+        """先验证两路参数，避免一路已启动后才发现另一路不能试调。"""
+        return {
+            ch: AutoBrightness(ch, max_gear=card.auto_max.value(), slot_frames=self._default_slot,
+                               wavelengths=self._cal_for(ch).wavelengths_nm)
+            for ch, card in self.cards.items()
+        }
+
+    def _try_gear(self, ch, gear, reason):
+        self.cards[ch].auto_status.setToolTip(reason)
+        self._send_cmd(build_cmd(True, gear, ch, self._auto[ch].slot_frames), auto=True)
+        self._show_trial(ch, time.perf_counter())
+
+    def _show_trial(self, ch, now):
+        ctrl = self._auto[ch]
+        waiting = ch in self._pending
+        trial = ctrl.trials + int(waiting)
+        state = "等待写入" if waiting else "调光中"
+        elapsed = now - self._auto_started[ch]
+        self.cards[ch].auto_status.setText(
+            f"{state} · 第 {trial} 次 · {self._gear_by_ch[ch]} 档 · 耗时 {elapsed:.1f} s")
+
+    def _finish_auto(self, ch, label, reason, *, warning=False):
+        ctrl = self._auto.pop(ch)
+        elapsed = time.perf_counter() - self._auto_started.pop(ch)
+        status = self.cards[ch].auto_status
+        status.setStyleSheet("color:#a33208" if warning else "color:#176244")
+        detail = (reason if warning else
+                  f"试调 {ctrl.trials} 次 · 亮档 10 帧均值最高 {ctrl.peak_fraction:.1%}")
+        status.setText(f"{label} · 耗时 {elapsed:.1f} s · {detail}")
+        status.setToolTip(reason)
+        # 只清这一条的暗参考、滑窗、基线和 AUC。另一条可能已经开始出值。
+        self._reset(channels=[ch])
+        self._pipe_for(ch).quality.reset()
+        self._rotate_record()
+
+    def _check_auto(self):
+        if not self._auto_session or not self._auto:
+            return
+        now = time.perf_counter()
+        for ch, ctrl in list(self._auto.items()):
+            if ch in self._pending:
+                if now - self._pending[ch][0][1] > WRITE_TIMEOUT_S:
+                    self._finish_auto(ch, "调光退出", "指令写入超时，请检查串口", warning=True)
+                    continue
+            elif event := ctrl.check_timeout(now):
+                self._finish_auto(ch, "调光退出", event.reason, warning=True)
+                continue
+            self._show_trial(ch, now)
+
+    def _feed_auto(self, frames):
+        for ch, ctrl in list(self._auto.items()):
+            if ch in self._pending:
+                continue
+            event = ctrl.feed(frames)
+            if event is None:
+                continue
+            if event.action == "adjust":
+                self._try_gear(ch, event.next_gear, event.reason)
+            elif event.action == "failed":
+                self._finish_auto(ch, "调光退出", event.reason, warning=True)
+            else:
+                label = "已锁定" if event.action == "locked" else "保留"
+                note = "暗电平偏高，" if event.dark_warning else ""
+                self._finish_auto(ch, f"{label} {event.gear} 档", note + event.reason,
+                                  warning=event.dark_warning or event.action == "limited")
+
+    def _queue_write(self, ch, frame):
+        self._pending.setdefault(ch, deque()).append((frame, time.perf_counter()))
+        self.worker.send(frame)
+
     def _command_written(self, frame: bytes) -> None:
         if self.sender() is not self.worker:
             return
         run, gear, ch = command_fields(frame)
+        if ch in self._pending:
+            queue = self._pending[ch]
+            if frame != queue[0][0]:
+                return
+            queue.popleft()
+            if not queue:
+                del self._pending[ch]
+            if self._stop_timer.isActive():
+                if not self._pending:
+                    self._finish_disconnect()
+                return
+            if run:
+                self._written_gears[ch] = gear
+            else:
+                self._written_gears.pop(ch, None)
+            self._gear_sent, self._chan_sent = gear, ch
+            if ch in self._auto and ch not in self._pending:
+                self._auto[ch].on_written(gear, time.perf_counter())
+            self._rotate_record()
         action = f"光强 {gear}" if run else "停止"
         self.lbl_tx.setText(f"已写入 · 通道 {ch} · {action} · {command_slot_frames(frame)} 帧")
         if ch == self._view_ch:
             self._sync_avg()
 
-    def _send_cmd(self, frame: bytes) -> None:
+    def _send_cmd(self, frame: bytes, *, auto=False) -> None:
         """发一条**已经造好**的指令帧，并走完换档位/换通道的全部善后。
 
         界面驱动的 `_send_brightness` 与两个固定帧按钮共用这一条路，
         否则「按钮发出去的帧」与「界面以为的状态」会分叉。
         """
+        if self.worker is None or self._stop_timer.isActive():
+            return
         run, g, ch = command_fields(frame)
+        managed = self._auto_session and ch in self.cards
+        if managed and not auto:
+            self._auto.pop(ch, None)
+            self._auto_started.pop(ch, None)
+            status = self.cards[ch].auto_status
+            status.setStyleSheet("")
+            status.setText("手动调光" if run else "已请求停止")
+            status.setToolTip("")
         count = command_slot_frames(frame) or self._slot_by_ch[ch]
         slot_changed = count != self._slot_by_ch[ch]
         prev = getattr(self, "_gear_sent", None)
         prev_ch = getattr(self, "_chan_sent", None)
-        self.worker.send(frame)
+        if managed:
+            self._queue_write(ch, frame)
+        else:
+            self.worker.send(frame)
+            self._gear_sent, self._chan_sent = g, ch
         if not self.simulate:
             self.lbl_tx.setText(f"通道 {ch} 等待写入")
-        self._gear_sent, self._chan_sent = g, ch
         # 记住这个通道的档位 —— 切回来时档位框要显示它自己的，
         # 开/关复选框重新勾上时也要用它自己的，而不是别人的。
         # 停止帧（档位写 0）不算"这个通道的档位"，不记。
@@ -1365,9 +1525,8 @@ class OnlineWindow(QtWidgets.QWidget):
         #
         # ⚠️ 只在**真的变了**时轮转。`_send_brightness` 会被防抖定时器
         #    重复触发（同一档位也会再发一次），不加这个守卫会产生文件碎片。
-        if self.archive is not None and (slot_changed or prev != g or prev_ch != ch):
-            self._stop_record()
-            self._start_record()
+        if not managed and (slot_changed or prev != g or prev_ch != ch):
+            self._rotate_record()
         # 质量层的会话基线也不能跨档位沿用 —— 同样只重置这一个通道的。
         self._pipe_for(ch).quality.reset()
         # 复选框跟着这一帧走 —— 不管这帧是谁造的（档位框、固定按钮、
@@ -1378,9 +1537,10 @@ class OnlineWindow(QtWidgets.QWidget):
             cb.setChecked(run)
             cb.blockSignals(False)
         self._refresh_chan_label()
-        if ch in self.cards:
+        # 自动换档不能吞掉用户正在输入、尚在防抖等待期的手动值。
+        if ch in self.cards and not (auto and self.cards[ch].timer.isActive()):
             self.cards[ch].sync()
-        if ch == self._view_ch:
+        if ch == self._view_ch and not (auto and self._bright_timer.isActive()):
             self._show_channel_settings()
 
     def _shortcut(self, ch: int, on: bool, name: str) -> None:
@@ -1494,6 +1654,8 @@ class OnlineWindow(QtWidgets.QWidget):
                 # 读归档时用 archive.replay_channels()。两者可能不一致：
                 # 下发了不等于设备开了，而且通道是累加的（开 2 号时 1 号还在）。
                 "channel_sent": sent_ch,
+                **({"gear_by_channel": {str(c): g for c, g in self._written_gears.items()},
+                    "auto_tuning_channels": sorted(self._auto)} if self._auto_session else {}),
                 "cal": self.cal.doc.get("version", "none"),
                 "cal_by_channel": {str(ch): c.doc.get("created", c.doc.get("version"))
                                    for ch, c in self.calibrations.items()},
@@ -1507,6 +1669,11 @@ class OnlineWindow(QtWidgets.QWidget):
             self.archive = None
             self.lbl_rec.setText(f"⚠ 归档未启动：{e}")
             self.lbl_rec.setStyleSheet("color:#c33")
+
+    def _rotate_record(self):
+        if self.archive is not None:
+            self._stop_record()
+            self._start_record()
 
     def _stop_record(self) -> None:
         if self.archive is not None:
@@ -1523,6 +1690,7 @@ class OnlineWindow(QtWidgets.QWidget):
 
     def _set_opening(self, opening: bool) -> None:
         self._opening = opening
+        self.chk_auto_start.setEnabled(not self.simulate and self.worker is None)
         self.spn_slot_frames.setEnabled(not opening and not self.simulate)
         for control in (self.cmb_chan, self.spn_bright, *self.chk_ch.values(),
                         self.btn_cmd_ch2, self.btn_cmd_stop):
@@ -1531,13 +1699,41 @@ class OnlineWindow(QtWidgets.QWidget):
             card.sync()
 
     def _disconnect(self) -> None:
+        if self._stop_timer.isActive():
+            return
         self._bright_timer.stop()
+        self._auto.clear()
+        self._auto_started.clear()
+        if self._auto_session and self.worker is not None and self.worker.isRunning():
+            # 自动连接启动过的两路即使被手动接管，也要等停灯写完再关串口。
+            self.btn_conn.setEnabled(False)
+            self._set_opening(True)
+            self.lbl_link.setText("正在停灯")
+            self._stop_timer.start(int(1000 * WRITE_TIMEOUT_S))
+            for ch in self.cards:
+                if self.chk_ch[ch].isChecked():
+                    self._queue_write(ch, build_cmd(False, 0, ch, self._slot_by_ch[ch]))
+            if self._pending:
+                return
+        self._finish_disconnect()
+
+    def _finish_disconnect(self, error=""):
+        self._stop_timer.stop()
+        self._auto.clear()
+        self._auto_started.clear()
+        self._pending.clear()
+        self._written_gears.clear()
+        self._auto_session = False
+        self.btn_conn.setEnabled(True)
         worker, self.worker = self.worker, None
         if worker is not None:
             worker.stop()
         self._stop_record()
         for card in self.cards.values():
             card.last_seen = None
+            card.auto_status.setStyleSheet("")
+            card.auto_status.setText("连接后自动调光 · 目标 80% ± 5 个百分点")
+            card.auto_status.setToolTip("")
         self._set_opening(False)
         self.btn_conn.setText("连接")
         self.lbl_tx.clear()
@@ -1546,6 +1742,11 @@ class OnlineWindow(QtWidgets.QWidget):
         self._refresh_home()
         self._sync_avg()
         self.lbl_link.setText("未连接")
+        if error:
+            QtWidgets.QMessageBox.critical(self, "串口错误", error)
+        if self._close_after_stop:
+            self._close_after_stop = False
+            QtCore.QTimer.singleShot(0, self.close)
 
     def _toggle_conn(self, *, gear: int = DEFAULT_GEAR) -> None:
         self._bright_timer.stop()
@@ -1564,8 +1765,14 @@ class OnlineWindow(QtWidgets.QWidget):
             except ValueError:
                 QtWidgets.QMessageBox.warning(self, "波特率", "波特率必须是整数。")
                 return
+            if self.chk_auto_start.isChecked():
+                try:
+                    self._auto = self._prepare_auto()
+                except ValueError as exc:
+                    self.lbl_link.setText(f"未连接，{exc}")
+                    return
             self.worker = SerialWorker(port, baud)
-            # 仅预设接收端的检查长度。实际只向当前通道发一条启动指令。
+            # 预设接收端的检查长度。实际指令等串口打开成功再发。
             for ch in self.chk_ch:
                 self.worker.stream.set_slot_frames(ch, self._default_slot)
             self.worker.commandWritten.connect(self._command_written)
@@ -1579,7 +1786,7 @@ class OnlineWindow(QtWidgets.QWidget):
         self.worker.start()
 
     def _serial_status(self, message: str) -> None:
-        if self.worker is None or self.sender() is not self.worker:
+        if self.worker is None or self.sender() is not self.worker or self._stop_timer.isActive():
             return
         self.lbl_link.setText(message)
         if not self._opening or not (self.simulate or message.startswith("已连接")):
@@ -1600,12 +1807,19 @@ class OnlineWindow(QtWidgets.QWidget):
             for ch, cb in self.chk_ch.items():
                 self._gear_by_ch[ch] = DEFAULT_GEAR
                 with QtCore.QSignalBlocker(cb):
-                    cb.setChecked(ch == self.channel())
-            self._gear_by_ch[self._view_ch] = self._startup_gear
+                    cb.setChecked(not self._auto and ch == self.channel())
+            if not self._auto:
+                self._gear_by_ch[self._view_ch] = self._startup_gear
             self._show_channel_settings()
             self._refresh_calibration()
             self._sync_avg()
-            self._send_brightness()
+            if self._auto:
+                self._auto_session = True
+                for ch, ctrl in self._auto.items():
+                    self._auto_started[ch] = time.perf_counter()
+                    self._try_gear(ch, ctrl.start_gear, "按本通道上限二分试调")
+            else:
+                self._send_brightness()
             for card in self.cards.values():
                 card.sync()
         self._start_record()
@@ -1613,11 +1827,12 @@ class OnlineWindow(QtWidgets.QWidget):
     def _on_failed(self, msg: str) -> None:
         if self.sender() is not None and self.sender() is not self.worker:
             return
-        self._disconnect()
-        QtWidgets.QMessageBox.critical(self, "串口错误", msg)
+        if self._auto_session:
+            msg += "，无法确认停灯，请检查设备"
+        self._finish_disconnect(msg)
 
     def _tick_rate(self) -> None:
-        if self.worker is None:
+        if self.worker is None or self._stop_timer.isActive():
             return
         fps = self._frames - self._last_frames
         self._last_frames = self._frames
@@ -1705,6 +1920,12 @@ class OnlineWindow(QtWidgets.QWidget):
         #    归档失败只计数，绝不中断测量（RawArchive.write 内部吞异常）。
         if self.archive is not None:
             self.archive.write(frames)
+        if self._stop_timer.isActive():
+            return
+        # 一批内可能锁定或换档。按批次进入时的状态隔离，最后一批试调帧也不参与测量。
+        tuning = self._auto.keys() | self._pending.keys()
+        if self._auto_session and self._auto:
+            self._feed_auto(frames)
 
         need = self.spn_avg.value()
         if need != self._need_ui:
@@ -1736,6 +1957,9 @@ class OnlineWindow(QtWidgets.QWidget):
             pipe._link = link
             if f.channel in self.cards:
                 self.cards[f.channel].last_seen = received_at
+            if f.channel in tuning:
+                pipe.n_frames += int(f.raw_primary)
+                continue
             pipe.feed(f, need)
 
     def _resize(self, need: int) -> None:
@@ -2007,6 +2231,10 @@ class OnlineWindow(QtWidgets.QWidget):
             self.p_toi.setXRange(0, max(need, 1), padding=0)
             self.p_toi.setYRange(0, 100, padding=0)
             self.txt_toi.setPos(need / 2.0, 50.0)
+        if self._view_ch in self._auto:
+            self.txt_toi.setText(f"CH{self._view_ch} 自动调光中，完成后开始测量")
+            self.txt_toi.show()
+            return
         # 一帧都没收到本通道的 —— 这不是「在攒」，是「没有」，要分开说
         mine, other = self._chan_counts()
         if other and not mine:
@@ -2101,6 +2329,11 @@ class OnlineWindow(QtWidgets.QWidget):
         self._draw_derived(self.pipe, self.c_rel, self.c_auc)
 
     def closeEvent(self, e) -> None:                             # noqa: N802
+        if self._auto_session and self.worker is not None:
+            e.ignore()
+            self._close_after_stop = True
+            self._disconnect()
+            return
         self._disconnect()
         e.accept()
 
@@ -2145,8 +2378,8 @@ def main(argv=None) -> int:
                     help="启动时不开归档（默认开启）")
     ap.add_argument("--port", default=DEFAULT_PORT,
                     help=f"启动时自动连的串口，默认 {DEFAULT_PORT}")
-    ap.add_argument("--gear", type=int, default=DEFAULT_GEAR,
-                    help=f"启动时下发的光源档位，默认 {DEFAULT_GEAR}")
+    ap.add_argument("--gear", type=int,
+                    help=f"指定启动档位并在本次启动时关闭自动调光，手动模式默认 {DEFAULT_GEAR}")
     ap.add_argument("--slot-frames", type=int, default=DEFAULT_SLOT_FRAMES,
                     help=f"连接时每档帧数，默认 {DEFAULT_SLOT_FRAMES}，连接后可按通道修改")
     ap.add_argument("--no-autostart", action="store_true",
@@ -2175,10 +2408,11 @@ def main(argv=None) -> int:
         app = QtWidgets.QApplication(sys.argv if argv is None else [])
         win = OnlineWindow(loaded[0] if loaded else None, simulate=a.simulate, archive_dir=a.archive_dir,
                            extra_calibrations=loaded[1:], slot_frames=a.slot_frames,
-                           mean_clip=not a.strict_clipping)
+                           mean_clip=not a.strict_clipping, fixed_start=a.gear is not None)
     except (OSError, ValueError, TypeError) as exc:
         ap.error(str(exc))
-    win.auto_port, win.auto_gear = a.port, a.gear
+    win.auto_port = a.port
+    win.auto_gear = DEFAULT_GEAR if a.gear is None else a.gear
     if a.no_archive:
         win.chk_rec.setChecked(False)
     win.show()

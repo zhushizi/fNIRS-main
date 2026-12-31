@@ -42,6 +42,8 @@ from srs_cal.serial_io import DEFAULT_SLOT_FRAMES
 # 光强控制看未补偿的 ADC，不能先除远端增益。波长均按线上顺序，列为近、远。
 _SCAN = (0.0, *p.WAVELENGTHS_NM, 0.0)
 _FS = p.ADC_FULL_SCALE
+AUTO_MAX_GEAR = 250  # 两个桌面窗口的默认试调上限，实际使用时可按通道调低。
+WRITE_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,11 @@ class AutoBrightness:
         self._rise_check = None
         self.gear: int | None = None
         self.decision: Decision | None = None
+
+    @property
+    def peak_fraction(self) -> float:
+        """供锁定后显示本档的最大亮档组均值幅度（相对满量程）。"""
+        return self._peak if self.gear is not None else 0.0
 
     @property
     def trials(self) -> int:

@@ -32,7 +32,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from srs_cal.serial_io import BAUDRATES, DEFAULT_PORT, DEFAULT_SLOT_FRAMES  # noqa: E402
-from srs_cal.auto_brightness import AutoBrightness, Criteria, middle_gear
+from srs_cal.auto_brightness import (AUTO_MAX_GEAR, WRITE_TIMEOUT_S, AutoBrightness,
+                                      Criteria, middle_gear)
 from srs_cal.workers import SerialWorker
 from srs_cal.archive import DEFAULT_DIR, archive_sample_rate, read_header, read_records
 from srs_cal.filter_view import FILTERS
@@ -44,13 +45,11 @@ from srs_cal.protocol import (
 )
 
 HISTORY = 3000
-AUTO_MAX_GEAR = 250  # 仅用于用户主动启用的自动调光。手动连接仍按 BRIGHTNESS_DEFAULT。
 AUTO_START_KEY = "auto_start"
 AUTO_CRITERIA = Criteria()
 MEAN_FRAMES = 10
 AUTO_GOAL = (f"亮档 {MEAN_FRAMES} 帧均值目标 {AUTO_CRITERIA.peak_target:.0%}"
              f" ± {AUTO_CRITERIA.peak_tolerance * 100:g} 个百分点")
-WRITE_TIMEOUT_S = 2.0
 COLORS = dict(zip(WAVELENGTHS, ("#ce3435", "#d57400", "#00855a", "#1464af", "#8441b7")))
 COLORS[0.] = "#5c6877"
 COLORS[None] = "#96733f"

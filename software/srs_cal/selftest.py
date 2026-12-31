@@ -22,6 +22,7 @@
   22–23 独立解码与安卓打包
   24–36 协议、采集与回放、双通道波形、硬件增益补偿与削顶判定
   37 双探测器波形窗口的分通道自动调光
+  38 在线双通道自动调光、测量隔离与归档
 
 ⚠️ 本自检证明的是【代码链路自洽】，不证明【模型对真实头部成立】。
    真实头部为分层结构，本包全部基于均匀半无限假设。
@@ -3971,7 +3972,8 @@ def t35_online_slots():
                              wavelengths_nm=hw.DESKTOP_SRS_NM)
     with tempfile.TemporaryDirectory() as td, patch.object(online.SerialWorker, "start"), \
             patch.object(online.SerialWorker, "send") as send:
-        win = online.OnlineWindow(cal, archive_dir=td)
+        settings = QtCore.QSettings(str(Path(td) / "online.ini"), QtCore.QSettings.IniFormat)
+        win = online.OnlineWindow(cal, archive_dir=td, settings=settings)
         win.cmb_port.clear()
         win.cmb_port.addItem("TEST", "TEST")
         try:
@@ -4126,7 +4128,7 @@ def t35_online_slots():
         finally:
             win.close()
 
-        other = online.OnlineWindow(cal, archive_dir=td, slot_frames=100)
+        other = online.OnlineWindow(cal, archive_dir=td, slot_frames=100, settings=settings)
         try:
             other.cmb_port.addItem("TEST", "TEST")
             other.auto_port, other.auto_gear = "TEST", 28
@@ -4611,6 +4613,122 @@ def t37_auto_brightness():
         config_dir.cleanup()
 
 
+def t38_online_auto_brightness():
+    """真实拆帧、虚拟串口写回和临时配置，检查试调和正式测量的分界。"""
+    import tempfile
+    import time
+    from unittest.mock import patch
+    from PyQt5 import QtCore, QtTest, QtWidgets
+    from srs_cal import archive, online
+    from srs_cal.protocol import (ADC_FULL_SCALE, STATUS_WAITING, WAVELENGTHS_NM,
+                                  build_cmd, build_grouped_frame)
+
+    print("\n[38] 在线双通道自动调光")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    with tempfile.TemporaryDirectory() as td, patch.object(online.SerialWorker, "start"), \
+            patch.object(online.SerialWorker, "isRunning", return_value=True), \
+            patch.object(online.SerialWorker, "stop") as stop, \
+            patch.object(online.SerialWorker, "send") as send, patch.object(online, "time", wraps=time) as clock:
+        clock.perf_counter.return_value = 100.0
+
+        def window():
+            settings = QtCore.QSettings(str(Path(td) / "online.ini"), QtCore.QSettings.IniFormat)
+            return online.OnlineWindow(archive_dir=td, settings=settings)
+
+        win = window()
+        _check("38 首次启动不自动调光", not win.chk_auto_start.isChecked())
+        win.chk_auto_start.click()
+        win.cards[1].auto_max.setValue(100)
+        win.cards[2].auto_max.setValue(80)
+        win.close()
+        win = window()
+        try:
+            win.spn_avg.setValue(1)
+            win.cmb_port.clear()
+            win.cmb_port.addItem("TEST", "TEST")
+            win.cmb_chan.setCurrentIndex(2)
+            win.btn_conn.click()
+            worker = win.worker
+            worker.statusMsg.emit("已连接 TEST")
+            worker.statusMsg.emit("已连接 TEST")
+            starts = [build_cmd(True, 50, 1, 50), build_cmd(True, 40, 2, 50)]
+            _check("38 重开记忆两路上限，重复连接通知只启动 CH1/CH2 各一次",
+                   win.chk_auto_start.isChecked() and [c.args[0] for c in send.call_args_list] == starts)
+
+            def cycles(n, first, second):
+                # 两组交替点亮。CH1 试调时每 10 帧一帧触顶，均值仍为 80%。
+                for _ in range(n):
+                    for j in range(11):
+                        block = b""
+                        for ch, fraction in ((1, first), (2, second)):
+                            if not j:
+                                block += build_grouped_frame(0, 1000, 1000, ch) * 50
+                            elif j % 2 != ch % 2:
+                                block += build_grouped_frame(0, 0, 0, ch, status=STATUS_WAITING) * 50
+                            else:
+                                wl = WAVELENGTHS_NM[(j - 1) // 2]
+                                near = round(fraction * ADC_FULL_SCALE)
+                                if ch == 1 and fraction == .8:
+                                    rest = round((10 * near - ADC_FULL_SCALE) / 9)
+                                    block += (build_grouped_frame(wl, 11000, ADC_FULL_SCALE, ch)
+                                              + build_grouped_frame(wl, 11000, rest, ch) * 9) * 5
+                                else:
+                                    block += build_grouped_frame(wl, 11000, near, ch) * 50
+                        clock.perf_counter.return_value += .1
+                        worker.framesReady.emit(worker.stream.feed(block, t_host=clock.perf_counter()))
+
+            cycles(1, 1., 1.)
+            _check("38 写入前的超限数据不调档", send.call_count == 2 and set(win._auto) == {1, 2})
+            for frame in starts:
+                worker.commandWritten.emit(frame)
+            cycles(4, .8, .5)
+            rise = build_cmd(True, 60, 2, 50)
+            _check("38 CH1 按均值锁定，CH2 升档，试调帧未进入平均窗及基线",
+                   send.call_count == 3 and send.call_args.args[0] == rise and set(win._auto) == {2}
+                   and all(not p.toi_hist and p.bl.baseline is None and not any(p.win.values())
+                           for p in win.pipes.values()))
+            worker.commandWritten.emit(rise)
+            cycles(2, 71000 / ADC_FULL_SCALE, .8)
+            _check("38 CH1 独立积窗，不等待 CH2 试调结束",
+                   np.array_equal(win.pipes[1].last_I, [[70000, 10000]] * 3)
+                   and 2 in win._auto and not any(win.pipes[2].win.values()))
+            gear = win.cards[2].gear
+            gear.setValue(37)
+            QtTest.QTest.keyClick(gear, QtCore.Qt.Key_Return)
+            _check("38 手动接管只结束本路调光", not win._auto and win.pipes[1].last_n == 1
+                   and send.call_args.args[0] == build_cmd(True, 37, 2, 50))
+            worker.commandWritten.emit(send.call_args.args[0])
+            cycles(1, 71000 / ADC_FULL_SCALE, .8)
+            win._stop_record()
+            paths = list(Path(td).glob("*.srsraw"))
+            headers = [archive.read_header(p) for p in paths]
+            _check("38 归档保留试调原始帧并标注试调通道、正式两路光强",
+                   sum(sum(1 for _ in archive.read_records(p)) for p in paths) == 8 * 1100
+                   and any(set(h["auto_tuning_channels"]) == {1, 2} for h in headers)
+                   and any(not h["auto_tuning_channels"] and h["gear_by_channel"] == {"1": 50, "2": 37}
+                           for h in headers))
+
+            send.reset_mock()
+            win.btn_conn.click()
+            stops = [build_cmd(False, 0, ch, 50) for ch in (1, 2)]
+            worker.commandWritten.emit(stops[0])
+            _check("38 手动接管后断开仍停两路，等待两份写入回调",
+                   sorted(c.args[0] for c in send.call_args_list) == sorted(stops) and not stop.called)
+            worker.commandWritten.emit(stops[1])
+            _check("38 两路停灯写完才断开", win.worker is None and stop.call_count == 1)
+            send.reset_mock()
+            win.btn_conn.click()
+            worker.statusMsg.emit("已连接 TEST")
+            win.worker.statusMsg.emit("已连接 TEST")
+            _check("38 重连重新试调，旧连接不再触发指令",
+                   [c.args[0] for c in send.call_args_list] == starts and set(win._auto) == {1, 2}
+                   and not win.pipes[1].toi_hist)
+        finally:
+            win.worker = None
+            win._stop_record()
+            win.close()
+
+
 def main() -> int:
     import os
 
@@ -4638,7 +4756,7 @@ def main() -> int:
                t26_joint_cycles, t27_serial_contract, t28_grouped_protocol, t29_grouped_waiting,
                t30_command_slots, t31_calibration_replay, t32_brightness_enter, t33_dual_means,
                t34_acquire_slots, t35_online_slots, t36_online_mean_clipping,
-               t37_auto_brightness):
+               t37_auto_brightness, t38_online_auto_brightness):
         fn()
     n_ok = sum(1 for _, ok in _RESULTS if ok)
     print("\n" + "=" * 72)
